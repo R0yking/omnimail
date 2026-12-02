@@ -1,26 +1,252 @@
-"""SQLite persistence layer for OmniMail with multi-user accounts and strict tenant data isolation."""
+"""Dual-engine persistence layer (SQLite local / PostgreSQL cloud) with multi-user tenant isolation."""
 import re
 import sqlite3
 import threading
+import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
 from .classifier import CATEGORIES, classify_message
-from .config import ATTACHMENTS_DIR, DB_PATH, ensure_directories
+from .config import ATTACHMENTS_DIR, DATABASE_URL, DB_PATH, USE_POSTGRES, ensure_directories
 from .crypto import decrypt_secret, encrypt_secret, hash_password, verify_password
 from .providers import get_provider
 from .security import validate_access_password, validate_safe_regex
+
+if USE_POSTGRES:
+    try:
+        import psycopg
+        from psycopg.rows import dict_row
+    except ImportError as exc:
+        raise RuntimeError(
+            "DATABASE_URL is configured for PostgreSQL, but 'psycopg' is not installed. "
+            "Run: pip install \"psycopg[binary]>=3.2,<4\""
+        ) from exc
+    _INTEGRITY_ERRORS: Tuple[type, ...] = (sqlite3.IntegrityError, psycopg.IntegrityError)
+    _PG_CONN_ERRORS: Tuple[type, ...] = (psycopg.OperationalError, psycopg.InterfaceError)
+else:
+    psycopg = None  # type: ignore[assignment]
+    dict_row = None  # type: ignore[assignment]
+    _INTEGRITY_ERRORS = (sqlite3.IntegrityError,)
+    _PG_CONN_ERRORS = ()
 
 _WRITE_LOCK = threading.RLock()
 _THREAD_LOCAL = threading.local()
 _DIRS_ENSURED = False
 
 _USERNAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{2,31}$")
+_PG_ID_TABLES = {"users", "accounts", "messages", "attachments", "drafts", "rules", "sync_logs"}
+_INSERT_TABLE_RE = re.compile(r"^\s*INSERT\s+(?:OR\s+IGNORE\s+)?INTO\s+([a-zA-Z_][a-zA-Z0-9_]*)\b", re.IGNORECASE)
+_INSERT_OR_IGNORE_RE = re.compile(r"^\s*INSERT\s+OR\s+IGNORE\s+INTO\b", re.IGNORECASE)
 
 
 def utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _convert_sql_for_pg(sql: str) -> Tuple[str, bool]:
+    """Translate SQLite-flavored SQL (`?`, `INSERT OR IGNORE`, `lastrowid`) into PostgreSQL SQL."""
+    s = sql.strip()
+    is_ignore = bool(_INSERT_OR_IGNORE_RE.match(s))
+    if is_ignore:
+        s = _INSERT_OR_IGNORE_RE.sub("INSERT INTO", s, count=1)
+
+    # Convert `?` placeholders to `%s` and escape literal `%` -> `%%` outside single-quoted literals
+    out: List[str] = []
+    in_quote = False
+    i = 0
+    n = len(s)
+    while i < n:
+        ch = s[i]
+        if ch == "'":
+            out.append(ch)
+            if in_quote and i + 1 < n and s[i + 1] == "'":
+                out.append("'")
+                i += 2
+                continue
+            in_quote = not in_quote
+        elif not in_quote and ch == "?":
+            out.append("%s")
+        elif not in_quote and ch == "%":
+            out.append("%%")
+        else:
+            out.append(ch)
+        i += 1
+    pg_sql = "".join(out).rstrip().rstrip(";")
+
+    if is_ignore and "ON CONFLICT" not in pg_sql.upper():
+        pg_sql = f"{pg_sql} ON CONFLICT DO NOTHING"
+
+    wants_id = False
+    m_ins = _INSERT_TABLE_RE.match(pg_sql)
+    if m_ins and not is_ignore:
+        tbl = m_ins.group(1).lower()
+        upper = pg_sql.upper()
+        if tbl in _PG_ID_TABLES and "RETURNING" not in upper and "ON CONFLICT" not in upper:
+            pg_sql = f"{pg_sql} RETURNING id"
+            wants_id = True
+    return pg_sql, wants_id
+
+
+class _PGCursorWrapper:
+    """SQLite-compatible cursor facade over a psycopg dict_row cursor."""
+
+    def __init__(self, cur: Any, lastrowid: Optional[int] = None) -> None:
+        self._cur = cur
+        self.lastrowid = lastrowid
+        self.rowcount = cur.rowcount
+
+    def fetchone(self) -> Optional[Dict[str, Any]]:
+        return self._cur.fetchone()
+
+    def fetchall(self) -> List[Dict[str, Any]]:
+        return self._cur.fetchall()
+
+
+class _PGConnWrapper:
+    """SQLite-compatible connection facade over psycopg with NUL-byte sanitization."""
+
+    def __init__(self, raw_conn: Any) -> None:
+        self._conn = raw_conn
+
+    def execute(self, sql: str, params: Any = ()) -> _PGCursorWrapper:
+        pg_sql, wants_id = _convert_sql_for_pg(sql)
+        if params:
+            clean_params = tuple(
+                p.replace("\x00", "") if isinstance(p, str) else p for p in params
+            )
+        else:
+            clean_params = None
+        cur = self._conn.cursor()
+        cur.execute(pg_sql, clean_params)
+        lastrowid = None
+        if wants_id:
+            row = cur.fetchone()
+            if row and "id" in row:
+                lastrowid = int(row["id"])
+        return _PGCursorWrapper(cur, lastrowid=lastrowid)
+
+    def commit(self) -> None:
+        self._conn.commit()
+
+    def rollback(self) -> None:
+        self._conn.rollback()
+
+
+def _normalize_pg_dsn(url: str) -> str:
+    if url.startswith("postgres://"):
+        return "postgresql://" + url[len("postgres://") :]
+    return url
+
+
+class _PGPool:
+    """Tiny thread-safe PostgreSQL connection pool (stdlib only; works with Neon scale-to-zero)."""
+
+    def __init__(self, max_size: int = 8, max_idle: float = 240.0) -> None:
+        self._idle: List[Tuple[Any, float]] = []
+        self._lock = threading.Lock()
+        self._sem = threading.BoundedSemaphore(max_size)
+        self._max_idle = max_idle
+
+    def _connect(self) -> Any:
+        return psycopg.connect(
+            _normalize_pg_dsn(DATABASE_URL),
+            row_factory=dict_row,
+            autocommit=False,
+            connect_timeout=15,
+            keepalives=1,
+            keepalives_idle=30,
+            keepalives_interval=10,
+            keepalives_count=3,
+        )
+
+    @staticmethod
+    def _close(raw: Any) -> None:
+        try:
+            raw.close()
+        except Exception:
+            pass
+
+    def acquire(self) -> Any:
+        if not self._sem.acquire(timeout=30):
+            raise RuntimeError("数据库连接繁忙，请稍后重试")
+        try:
+            now = time.monotonic()
+            while True:
+                with self._lock:
+                    item = self._idle.pop() if self._idle else None
+                if item is None:
+                    return self._connect()
+                raw, last_used = item
+                if getattr(raw, "closed", False) or getattr(raw, "broken", False):
+                    self._close(raw)
+                    continue
+                if now - last_used > self._max_idle:
+                    self._close(raw)
+                    continue
+                if now - last_used > 60.0:
+                    try:
+                        with raw.cursor() as cur:
+                            cur.execute("SELECT 1")
+                        raw.rollback()
+                    except Exception:
+                        self._close(raw)
+                        continue
+                return raw
+        except Exception:
+            self._sem.release()
+            raise
+
+    def release(self, raw: Any, broken: bool = False) -> None:
+        try:
+            if broken or getattr(raw, "closed", False) or getattr(raw, "broken", False):
+                self._close(raw)
+            else:
+                with self._lock:
+                    self._idle.append((raw, time.monotonic()))
+        finally:
+            self._sem.release()
+
+
+_PG_POOL: Optional[_PGPool] = _PGPool() if USE_POSTGRES else None
+
+
+@contextmanager
+def _pg_session(write: bool):
+    """Reentrant per-thread PG session: nested get_conn/get_readonly_conn share the outer transaction."""
+    depth = getattr(_THREAD_LOCAL, "pg_depth", 0)
+    if depth > 0:
+        _THREAD_LOCAL.pg_depth = depth + 1
+        try:
+            yield _THREAD_LOCAL.pg_wrapper
+        finally:
+            _THREAD_LOCAL.pg_depth -= 1
+        return
+
+    raw = _PG_POOL.acquire()
+    wrapper = _PGConnWrapper(raw)
+    _THREAD_LOCAL.pg_depth = 1
+    _THREAD_LOCAL.pg_wrapper = wrapper
+    broken = False
+    try:
+        yield wrapper
+        if write:
+            raw.commit()
+        else:
+            raw.rollback()
+    except _PG_CONN_ERRORS:
+        broken = True
+        raise
+    except BaseException:
+        try:
+            raw.rollback()
+        except Exception:
+            broken = True
+        raise
+    finally:
+        _THREAD_LOCAL.pg_depth = 0
+        _THREAD_LOCAL.pg_wrapper = None
+        _PG_POOL.release(raw, broken=broken)
 
 
 def _get_thread_conn() -> sqlite3.Connection:
@@ -47,13 +273,23 @@ def _get_thread_conn() -> sqlite3.Connection:
 
 @contextmanager
 def get_readonly_conn():
-    """Lock-free WAL read connection reused per worker thread."""
+    """Lock-free read connection reused per worker thread (SQLite WAL or PostgreSQL)."""
+    if USE_POSTGRES:
+        with _pg_session(write=False) as conn:
+            yield conn
+        return
+
     yield _get_thread_conn()
 
 
 @contextmanager
 def get_conn():
-    """Serialized write transaction reusing the thread-local SQLite connection."""
+    """Write transaction reusing the thread-local connection (SQLite serialized / PostgreSQL MVCC)."""
+    if USE_POSTGRES:
+        with _pg_session(write=True) as conn:
+            yield conn
+        return
+
     with _WRITE_LOCK:
         conn = _get_thread_conn()
         try:
@@ -168,7 +404,180 @@ def _migrate_single_to_multi_user(conn: sqlite3.Connection) -> None:
         conn.execute("PRAGMA foreign_keys = ON;")
 
 
+def _init_postgres_db() -> None:
+    """Create multi-user schema and indexes in PostgreSQL (idempotent)."""
+    ddl_statements = [
+        """
+        CREATE TABLE IF NOT EXISTS users (
+            id SERIAL PRIMARY KEY,
+            username TEXT NOT NULL UNIQUE,
+            email TEXT NOT NULL DEFAULT '',
+            display_name TEXT NOT NULL,
+            password_hash TEXT NOT NULL,
+            role TEXT NOT NULL DEFAULT 'user',
+            session_version INTEGER NOT NULL DEFAULT 1,
+            is_active INTEGER NOT NULL DEFAULT 1,
+            created_at TEXT NOT NULL,
+            last_login_at TEXT NOT NULL DEFAULT ''
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS user_settings (
+            user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            key TEXT NOT NULL,
+            value TEXT NOT NULL,
+            PRIMARY KEY (user_id, key)
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS settings (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS accounts (
+            id SERIAL PRIMARY KEY,
+            user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            provider_id TEXT NOT NULL,
+            email TEXT NOT NULL,
+            display_name TEXT NOT NULL,
+            password_enc TEXT NOT NULL DEFAULT '',
+            imap_host TEXT NOT NULL DEFAULT '',
+            imap_port INTEGER NOT NULL DEFAULT 993,
+            imap_security TEXT NOT NULL DEFAULT 'ssl',
+            smtp_host TEXT NOT NULL DEFAULT '',
+            smtp_port INTEGER NOT NULL DEFAULT 465,
+            smtp_security TEXT NOT NULL DEFAULT 'ssl',
+            color TEXT NOT NULL DEFAULT '#2563EB',
+            is_demo INTEGER NOT NULL DEFAULT 0,
+            is_enabled INTEGER NOT NULL DEFAULT 1,
+            last_sync_at TEXT DEFAULT '',
+            sync_status TEXT NOT NULL DEFAULT 'idle',
+            sync_error TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL,
+            UNIQUE(user_id, email)
+        )
+        """,
+        "CREATE INDEX IF NOT EXISTS idx_accounts_user ON accounts(user_id)",
+        """
+        CREATE TABLE IF NOT EXISTS messages (
+            id SERIAL PRIMARY KEY,
+            account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+            remote_uid TEXT NOT NULL DEFAULT '',
+            message_id TEXT NOT NULL DEFAULT '',
+            folder TEXT NOT NULL DEFAULT 'INBOX',
+            remote_folder TEXT NOT NULL DEFAULT 'INBOX',
+            sender_name TEXT NOT NULL DEFAULT '',
+            sender_email TEXT NOT NULL DEFAULT '',
+            recipients TEXT NOT NULL DEFAULT '',
+            cc TEXT NOT NULL DEFAULT '',
+            subject TEXT NOT NULL DEFAULT '',
+            snippet TEXT NOT NULL DEFAULT '',
+            body_text TEXT NOT NULL DEFAULT '',
+            body_html TEXT NOT NULL DEFAULT '',
+            raw_headers TEXT NOT NULL DEFAULT '',
+            date_iso TEXT NOT NULL,
+            is_read INTEGER NOT NULL DEFAULT 0,
+            is_starred INTEGER NOT NULL DEFAULT 0,
+            has_attachments INTEGER NOT NULL DEFAULT 0,
+            category TEXT NOT NULL DEFAULT 'general',
+            otp_code TEXT NOT NULL DEFAULT '',
+            matched_rule TEXT NOT NULL DEFAULT '',
+            in_reply_to TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL
+        )
+        """,
+        """
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_account_remote_uid
+            ON messages(account_id, remote_folder, remote_uid)
+            WHERE remote_uid != ''
+        """,
+        "CREATE INDEX IF NOT EXISTS idx_messages_folder_date ON messages(folder, date_iso DESC)",
+        "CREATE INDEX IF NOT EXISTS idx_messages_account_folder ON messages(account_id, folder, date_iso DESC)",
+        "CREATE INDEX IF NOT EXISTS idx_messages_category ON messages(category, date_iso DESC)",
+        "CREATE INDEX IF NOT EXISTS idx_messages_unread_acct ON messages(folder, is_read, account_id)",
+        "CREATE INDEX IF NOT EXISTS idx_messages_starred_date ON messages(is_starred, folder, date_iso DESC)",
+        """
+        CREATE TABLE IF NOT EXISTS attachments (
+            id SERIAL PRIMARY KEY,
+            message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+            filename TEXT NOT NULL,
+            content_type TEXT NOT NULL DEFAULT 'application/octet-stream',
+            size_bytes INTEGER NOT NULL DEFAULT 0,
+            storage_path TEXT NOT NULL,
+            content_id TEXT NOT NULL DEFAULT '',
+            content_blob BYTEA,
+            created_at TEXT NOT NULL
+        )
+        """,
+        "ALTER TABLE attachments ADD COLUMN IF NOT EXISTS content_blob BYTEA",
+        "CREATE INDEX IF NOT EXISTS idx_attachments_msg ON attachments(message_id)",
+        """
+        CREATE TABLE IF NOT EXISTS drafts (
+            id SERIAL PRIMARY KEY,
+            user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            account_id INTEGER REFERENCES accounts(id) ON DELETE SET NULL,
+            to_addr TEXT NOT NULL DEFAULT '',
+            cc_addr TEXT NOT NULL DEFAULT '',
+            bcc_addr TEXT NOT NULL DEFAULT '',
+            subject TEXT NOT NULL DEFAULT '',
+            body_html TEXT NOT NULL DEFAULT '',
+            body_text TEXT NOT NULL DEFAULT '',
+            reply_to_message_id INTEGER,
+            updated_at TEXT NOT NULL
+        )
+        """,
+        "CREATE INDEX IF NOT EXISTS idx_drafts_user ON drafts(user_id, updated_at DESC)",
+        """
+        CREATE TABLE IF NOT EXISTS rules (
+            id SERIAL PRIMARY KEY,
+            user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            name TEXT NOT NULL,
+            match_field TEXT NOT NULL DEFAULT 'any',
+            match_operator TEXT NOT NULL DEFAULT 'contains',
+            match_value TEXT NOT NULL,
+            target_category TEXT NOT NULL DEFAULT 'general',
+            action_star INTEGER NOT NULL DEFAULT 0,
+            action_mark_read INTEGER NOT NULL DEFAULT 0,
+            enabled INTEGER NOT NULL DEFAULT 1,
+            created_at TEXT NOT NULL
+        )
+        """,
+        "CREATE INDEX IF NOT EXISTS idx_rules_user ON rules(user_id)",
+        """
+        CREATE TABLE IF NOT EXISTS sync_logs (
+            id SERIAL PRIMARY KEY,
+            account_id INTEGER REFERENCES accounts(id) ON DELETE CASCADE,
+            status TEXT NOT NULL,
+            fetched_count INTEGER NOT NULL DEFAULT 0,
+            message TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL
+        )
+        """,
+        "CREATE INDEX IF NOT EXISTS idx_sync_logs_account ON sync_logs(account_id, id DESC)",
+    ]
+    with get_conn() as conn:
+        for stmt in ddl_statements:
+            conn.execute(stmt)
+        defaults = {
+            "allow_registration": "true",
+            "theme": "light",
+            "block_remote_images": "true",
+            "sync_limit": "40",
+        }
+        for key, val in defaults.items():
+            conn.execute(
+                "INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)",
+                (key, val),
+            )
+
+
 def init_db() -> None:
+    if USE_POSTGRES:
+        _init_postgres_db()
+        return
+
     with get_conn() as conn:
         conn.executescript(
             """
@@ -462,7 +871,7 @@ def register_user(username: str, password: str, display_name: str = "", email: s
                 """,
                 (clean_username, clean_email, clean_display, pwd_hash, role, now, now),
             )
-        except sqlite3.IntegrityError:
+        except _INTEGRITY_ERRORS:
             raise ValueError("该用户名已被注册，请换一个用户名")
         row = conn.execute("SELECT * FROM users WHERE id = ?", (cur.lastrowid,)).fetchone()
         return _serialize_user(row)
@@ -589,9 +998,9 @@ def _serialize_account(row: sqlite3.Row, include_secret: bool = False) -> Dict[s
         "created_at": row["created_at"],
     }
     if "unread_count" in row.keys():
-        item["unread_count"] = row["unread_count"] or 0
+        item["unread_count"] = int(row["unread_count"] or 0)
     if "total_count" in row.keys():
-        item["total_count"] = row["total_count"] or 0
+        item["total_count"] = int(row["total_count"] or 0)
     if include_secret:
         item["password"] = decrypt_secret(row["password_enc"]) if row["password_enc"] else ""
     return item
@@ -1005,22 +1414,41 @@ def save_message_with_attachments(
         msg_id = cur.lastrowid
 
         for att in att_list:
-            conn.execute(
-                """
-                INSERT INTO attachments (
-                    message_id, filename, content_type, size_bytes, storage_path, content_id, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    msg_id,
-                    att["filename"],
-                    att.get("content_type", "application/octet-stream"),
-                    att.get("size_bytes", 0),
-                    att["storage_path"],
-                    att.get("content_id", ""),
-                    now,
-                ),
-            )
+            if USE_POSTGRES:
+                conn.execute(
+                    """
+                    INSERT INTO attachments (
+                        message_id, filename, content_type, size_bytes, storage_path, content_id, content_blob, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        msg_id,
+                        att["filename"],
+                        att.get("content_type", "application/octet-stream"),
+                        att.get("size_bytes", 0),
+                        att["storage_path"],
+                        att.get("content_id", ""),
+                        att.get("content_blob"),
+                        now,
+                    ),
+                )
+            else:
+                conn.execute(
+                    """
+                    INSERT INTO attachments (
+                        message_id, filename, content_type, size_bytes, storage_path, content_id, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        msg_id,
+                        att["filename"],
+                        att.get("content_type", "application/octet-stream"),
+                        att.get("size_bytes", 0),
+                        att["storage_path"],
+                        att.get("content_id", ""),
+                        now,
+                    ),
+                )
         return msg_id, True
 
 
@@ -1107,22 +1535,41 @@ def save_messages_batch(
             inserted_count += 1
 
             for att in att_list:
-                conn.execute(
-                    """
-                    INSERT INTO attachments (
-                        message_id, filename, content_type, size_bytes, storage_path, content_id, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        msg_id,
-                        att["filename"],
-                        att.get("content_type", "application/octet-stream"),
-                        att.get("size_bytes", 0),
-                        att["storage_path"],
-                        att.get("content_id", ""),
-                        now,
-                    ),
-                )
+                if USE_POSTGRES:
+                    conn.execute(
+                        """
+                        INSERT INTO attachments (
+                            message_id, filename, content_type, size_bytes, storage_path, content_id, content_blob, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            msg_id,
+                            att["filename"],
+                            att.get("content_type", "application/octet-stream"),
+                            att.get("size_bytes", 0),
+                            att["storage_path"],
+                            att.get("content_id", ""),
+                            att.get("content_blob"),
+                            now,
+                        ),
+                    )
+                else:
+                    conn.execute(
+                        """
+                        INSERT INTO attachments (
+                            message_id, filename, content_type, size_bytes, storage_path, content_id, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            msg_id,
+                            att["filename"],
+                            att.get("content_type", "application/octet-stream"),
+                            att.get("size_bytes", 0),
+                            att["storage_path"],
+                            att.get("content_id", ""),
+                            now,
+                        ),
+                    )
     return inserted_count
 
 
@@ -1170,10 +1617,10 @@ def list_messages(
 
     q = (search or "").strip()
     if q:
-        like = f"%{q}%"
+        like = f"%{q.lower()}%"
         clauses.append(
-            "(m.subject LIKE ? OR m.sender_name LIKE ? OR m.sender_email LIKE ? "
-            "OR m.body_text LIKE ? OR m.otp_code LIKE ? OR m.recipients LIKE ?)"
+            "(LOWER(m.subject) LIKE ? OR LOWER(m.sender_name) LIKE ? OR LOWER(m.sender_email) LIKE ? "
+            "OR LOWER(m.body_text) LIKE ? OR LOWER(m.otp_code) LIKE ? OR LOWER(m.recipients) LIKE ?)"
         )
         params.extend([like, like, like, like, like, like])
 
@@ -1524,7 +1971,7 @@ def get_fast_counts(user_id: int, account_id: Optional[int] = None) -> Dict[str,
             """,
             acc_params,
         ).fetchall()
-        cat_lookup = {r["category"]: {"total": r["total"], "unread": r["unread"] or 0} for r in cat_rows}
+        cat_lookup = {r["category"]: {"total": int(r["total"] or 0), "unread": int(r["unread"] or 0)} for r in cat_rows}
         categories = [{**c, **cat_lookup.get(c["id"], {"total": 0, "unread": 0})} for c in CATEGORIES]
 
         acc_rows = conn.execute(
@@ -1541,8 +1988,8 @@ def get_fast_counts(user_id: int, account_id: Optional[int] = None) -> Dict[str,
         ).fetchall()
         account_counts = {
             str(r["account_id"]): {
-                "unread_count": r["unread_count"] or 0,
-                "total_count": r["total_count"] or 0,
+                "unread_count": int(r["unread_count"] or 0),
+                "total_count": int(r["total_count"] or 0),
             }
             for r in acc_rows
         }
@@ -1550,12 +1997,12 @@ def get_fast_counts(user_id: int, account_id: Optional[int] = None) -> Dict[str,
         return {
             "account_id": account_id,
             "folders": {
-                "INBOX": agg["inbox_total"] or 0,
-                "UNREAD": agg["inbox_unread"] or 0,
-                "STARRED": agg["starred_total"] or 0,
-                "SENT": agg["sent_total"] or 0,
-                "DRAFTS": drafts_total,
-                "TRASH": agg["trash_total"] or 0,
+                "INBOX": int(agg["inbox_total"] or 0),
+                "UNREAD": int(agg["inbox_unread"] or 0),
+                "STARRED": int(agg["starred_total"] or 0),
+                "SENT": int(agg["sent_total"] or 0),
+                "DRAFTS": int(drafts_total or 0),
+                "TRASH": int(agg["trash_total"] or 0),
             },
             "categories": categories,
             "account_counts": account_counts,
@@ -1599,14 +2046,24 @@ def get_summary_stats(user_id: int, account_id: Optional[int] = None) -> Dict[st
             (user_id,),
         ).fetchall()
 
+        db_bytes = 0
+        if USE_POSTGRES:
+            try:
+                sz_row = conn.execute("SELECT pg_database_size(current_database()) AS sz").fetchone()
+                db_bytes = int(sz_row["sz"] or 0) if sz_row else 0
+            except Exception:
+                db_bytes = 0
+        elif DB_PATH.exists():
+            db_bytes = DB_PATH.stat().st_size
+
         return {
             "account_id": account_id,
             "folders": counts["folders"],
             "categories": counts["categories"],
             "storage": {
-                "attachments_count": att_row["cnt"],
-                "attachments_bytes": att_row["s"],
-                "db_bytes": DB_PATH.stat().st_size if DB_PATH.exists() else 0,
+                "attachments_count": int(att_row["cnt"] or 0),
+                "attachments_bytes": int(att_row["s"] or 0),
+                "db_bytes": db_bytes,
             },
             "recent_sync_logs": [dict(r) for r in recent_logs],
         }

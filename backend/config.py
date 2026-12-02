@@ -35,6 +35,8 @@ HOST = os.environ.get("MAILHUB_HOST", "127.0.0.1")
 PORT = int(os.environ.get("PORT") or os.environ.get("MAILHUB_PORT") or "8765")
 MAX_UPLOAD_BYTES = int(os.environ.get("MAILHUB_MAX_UPLOAD_MB", "25")) * 1024 * 1024
 DEFAULT_SYNC_LIMIT = int(os.environ.get("MAILHUB_SYNC_LIMIT", "40"))
+DATABASE_URL = (os.environ.get("DATABASE_URL") or os.environ.get("MAILHUB_DATABASE_URL") or "").strip()
+USE_POSTGRES = DATABASE_URL.lower().startswith(("postgres://", "postgresql://"))
 
 
 def ensure_directories() -> None:

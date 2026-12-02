@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 from urllib.parse import unquote
 
-from .config import ATTACHMENTS_DIR, DEFAULT_SYNC_LIMIT, ensure_directories
+from .config import ATTACHMENTS_DIR, DEFAULT_SYNC_LIMIT, USE_POSTGRES, ensure_directories
 from .database import (
     get_account,
     save_message_with_attachments,
@@ -369,6 +369,7 @@ def _parse_raw_email(
                         "size_bytes": len(data),
                         "storage_path": f"acc_{account_id}/{disk_name}",
                         "content_id": cid,
+                        "content_blob": data if (USE_POSTGRES and len(data) <= 512 * 1024) else None,
                     }
                 )
             elif ctype == "text/plain":
