@@ -19,7 +19,7 @@ from typing import Any, Dict, Optional
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
 from backend.classifier import CATEGORIES
-from backend.config import ATTACHMENTS_DIR, HOST, MAX_UPLOAD_BYTES, PORT, STATIC_DIR, ensure_directories
+from backend.config import ATTACHMENTS_DIR, HOST, MAX_UPLOAD_BYTES, PORT, STATIC_DIR, USE_POSTGRES, ensure_directories
 from backend.crypto import derive_session_signing_key
 from backend.database import (
     admin_delete_user,
@@ -468,7 +468,14 @@ class MailHubHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/health":
-            self._send_json({"ok": True, "service": "omnimail", "mode": "multi-user"})
+            self._send_json(
+                {
+                    "ok": True,
+                    "service": "omnimail",
+                    "mode": "multi-user",
+                    "db": "postgresql" if USE_POSTGRES else "sqlite",
+                }
+            )
             return
 
         if path == "/api/auth/status":
@@ -598,10 +605,13 @@ class MailHubHandler(BaseHTTPRequestHandler):
                         return
                 else:
                     full = (ATTACHMENTS_DIR / storage_path).resolve()
-                    if not str(full).startswith(str(ATTACHMENTS_DIR.resolve())) or not full.is_file():
+                    if str(full).startswith(str(ATTACHMENTS_DIR.resolve())) and full.is_file():
+                        data = full.read_bytes()
+                    elif att.get("content_blob"):
+                        data = bytes(att["content_blob"])
+                    else:
                         self.send_error(HTTPStatus.NOT_FOUND, "File missing")
                         return
-                    data = full.read_bytes()
                 ctype = (att["content_type"] or "application/octet-stream").lower()
                 download = qs.get("download", [""])[0].lower() in ("1", "true")
 
@@ -832,7 +842,12 @@ class MailHubHandler(BaseHTTPRequestHandler):
                 try:
                     acc = create_account(uid, body)
                 except Exception as exc:
-                    msg = "您已添加过该邮箱地址，请勿重复添加" if "UNIQUE" in str(exc) else str(exc)
+                    low_err = str(exc).lower()
+                    msg = (
+                        "您已添加过该邮箱地址，请勿重复添加"
+                        if ("unique" in low_err or "duplicate key" in low_err)
+                        else str(exc)
+                    )
                     self._send_json({"ok": False, "error": msg}, status=400)
                     return
                 sync_result = None
@@ -1163,6 +1178,7 @@ def run_server(host: str = HOST, port: int = PORT) -> None:
     print("  OmniMail · 全邮汇多邮箱聚合工作台（多用户开源满防版）已启动")
     print(f"  访问地址: http://{'127.0.0.1' if host == '0.0.0.0' else host}:{port} (bind={host})")
     print(f"  多用户模式: 已注册 {ucnt} 位用户 | 自由注册: {'开放' if _is_registration_allowed() else '已关闭'}")
+    print(f"  存储引擎: {'PostgreSQL (云端持久化)' if USE_POSTGRES else 'SQLite (本地文件)'}")
     print("  安全防护: 多用户租户隔离 + CSP + CSRF + Anti-SSRF + 防暴破 + 沙箱邮件")
     print("=" * 68)
     sys.stdout.flush()

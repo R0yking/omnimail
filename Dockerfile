@@ -1,5 +1,8 @@
 FROM python:3.11-slim
 
+# Optional PostgreSQL driver (only used when DATABASE_URL is set; local SQLite needs zero deps)
+RUN pip install --no-cache-dir "psycopg[binary]>=3.2,<4"
+
 RUN useradd -m -u 10001 omnimail
 WORKDIR /app
 
