@@ -1,1 +1,790 @@
-init
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>OmniMail 全邮汇 · 多邮箱统一整合工作台</title>
+  <link rel="stylesheet" href="/css/app.css" />
+</head>
+<body>
+  <!-- Multi-User Login / Register Screen -->
+  <div id="authOverlay" class="auth-overlay hidden">
+    <div class="auth-card">
+      <div class="auth-brand">
+        <div class="brand-logo lg">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="2" y="4" width="20" height="16" rx="3"></rect>
+            <path d="m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7"></path>
+          </svg>
+        </div>
+        <div>
+          <h1 id="authOverlayTitle">OmniMail 全邮汇</h1>
+          <p id="authOverlayDesc">多用户独立隔离 · 聚合管理您的全部国内外邮箱</p>
+        </div>
+      </div>
+
+      <div id="authModeTabs" class="auth-tabs">
+        <button type="button" class="auth-tab active" data-auth-tab="login">登录账号</button>
+        <button type="button" class="auth-tab" data-auth-tab="register" id="authRegisterTabBtn">注册新账号</button>
+      </div>
+
+      <div id="firstAdminBanner" class="auth-info-banner hidden">
+        首次部署：首个注册的账号将自动成为系统管理员。
+      </div>
+
+      <!-- Login Form -->
+      <form id="authLoginForm" class="auth-form">
+        <div class="form-group">
+          <label for="authUsernameInput">用户名</label>
+          <input type="text" id="authUsernameInput" placeholder="请输入用户名（如 admin）" autocomplete="username" required />
+        </div>
+        <div class="form-group">
+          <label for="authPasswordInput">登录密码</label>
+          <input type="password" id="authPasswordInput" placeholder="请输入登录密码" autocomplete="current-password" required />
+        </div>
+        <div id="authErrorMsg" class="inline-error hidden"></div>
+        <button type="submit" class="btn btn-primary btn-block">登录进入工作台</button>
+      </form>
+
+      <!-- Register Form -->
+      <form id="authRegisterForm" class="auth-form hidden">
+        <div class="form-row-2">
+          <div class="form-group">
+            <label for="regUsernameInput">用户名 *</label>
+            <input type="text" id="regUsernameInput" placeholder="3-32位字母/数字" autocomplete="username" required />
+          </div>
+          <div class="form-group">
+            <label for="regDisplayNameInput">显示昵称</label>
+            <input type="text" id="regDisplayNameInput" placeholder="如：林晨（选填）" />
+          </div>
+        </div>
+        <div class="form-group">
+          <label for="regPasswordInput">登录密码 *（≥8位含字母与数字）</label>
+          <input type="password" id="regPasswordInput" placeholder="请设置高强度密码" autocomplete="new-password" required />
+        </div>
+        <div class="form-group">
+          <label for="regPasswordConfirm">确认登录密码 *</label>
+          <input type="password" id="regPasswordConfirm" placeholder="再次输入密码" autocomplete="new-password" required />
+        </div>
+        <label class="reg-demo-check">
+          <input type="checkbox" id="regLoadDemo" checked />
+          <span>同时载入 6 家主流邮箱演示数据体验（随时可在设置中一键清空）</span>
+        </label>
+        <div id="regErrorMsg" class="inline-error hidden"></div>
+        <button type="submit" class="btn btn-primary btn-block">创建独立账号并进入</button>
+      </form>
+    </div>
+  </div>
+
+  <!-- Main Gmail-Style 2-Pane Application Shell -->
+  <div id="appShell" class="app-shell">
+    <!-- Left Navigation Sidebar -->
+    <aside id="sidebar" class="sidebar">
+      <div class="sidebar-header">
+        <div class="brand" id="brandHomeBtn" title="返回全部收件箱">
+          <div class="brand-logo">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="2" y="4" width="20" height="16" rx="3"></rect>
+              <path d="m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7"></path>
+            </svg>
+          </div>
+          <div class="brand-text">
+            <span class="brand-title">OmniMail</span>
+            <span class="brand-sub">全邮汇聚合邮箱</span>
+          </div>
+        </div>
+        <div class="sidebar-header-actions">
+          <button id="themeToggleBtn" class="icon-btn" title="切换浅色 / 深色主题" aria-label="切换主题"></button>
+          <button id="logoutBtn" class="icon-btn hidden" title="锁定退出" aria-label="锁定退出">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
+          </button>
+        </div>
+      </div>
+
+      <div class="sidebar-compose">
+        <button id="composeBtn" class="btn btn-primary btn-compose">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>
+          <span>写新邮件</span>
+          <kbd class="kbd-hint">C</kbd>
+        </button>
+      </div>
+
+      <div class="sidebar-scroll">
+        <!-- Core Folders -->
+        <nav class="nav-section" aria-label="文件夹">
+          <div class="nav-section-header">
+            <span class="nav-section-title" id="folderSectionTitle">全部邮箱</span>
+            <button id="exitSingleAccountSidebarBtn" class="text-btn primary hidden" title="返回查看全部邮箱">查看全部</button>
+          </div>
+          <button class="nav-item active" data-folder="INBOX">
+            <span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="22 12 16 12 14 15 10 15 8 12 2 12"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/></svg></span>
+            <span class="nav-label" id="inboxNavLabel">收件箱</span>
+            <span class="nav-badge badge-primary" id="badge-INBOX">0</span>
+          </button>
+          <button class="nav-item" data-folder="UNREAD">
+            <span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="3" fill="currentColor"/></svg></span>
+            <span class="nav-label">未读邮件</span>
+            <span class="nav-badge" id="badge-UNREAD">0</span>
+          </button>
+          <button class="nav-item" data-folder="STARRED">
+            <span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg></span>
+            <span class="nav-label">已加星标</span>
+            <span class="nav-badge" id="badge-STARRED">0</span>
+          </button>
+          <button class="nav-item" data-folder="SENT">
+            <span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg></span>
+            <span class="nav-label">已发送</span>
+            <span class="nav-badge" id="badge-SENT">0</span>
+          </button>
+          <button class="nav-item" data-folder="DRAFTS">
+            <span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z"/><polyline points="14 2 14 8 20 8"/></svg></span>
+            <span class="nav-label">草稿箱</span>
+            <span class="nav-badge" id="badge-DRAFTS">0</span>
+          </button>
+          <button class="nav-item" data-folder="TRASH">
+            <span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg></span>
+            <span class="nav-label">回收站</span>
+            <span class="nav-badge" id="badge-TRASH">0</span>
+          </button>
+        </nav>
+
+        <!-- Smart Categories -->
+        <section class="nav-section">
+          <div class="nav-section-header">
+            <span class="nav-section-title">智能分类</span>
+            <button id="openRulesMiniBtn" class="text-btn" title="自定义分类规则">规则</button>
+          </div>
+          <div id="categoryNavList" class="category-nav-list"></div>
+        </section>
+
+        <!-- Connected Mailboxes -->
+        <section class="nav-section">
+          <div class="nav-section-header">
+            <span class="nav-section-title">已整合邮箱</span>
+            <button id="addAccountBtn" class="text-btn primary">+ 添加邮箱</button>
+          </div>
+          <div id="accountNavList" class="account-nav-list"></div>
+        </section>
+      </div>
+
+      <!-- Current Logged-In User Strip -->
+      <div id="sidebarUserCard" class="sidebar-user-card hidden">
+        <div id="sidebarUserAvatar" class="user-mini-avatar">A</div>
+        <div class="user-mini-meta">
+          <div class="user-mini-name-row">
+            <strong id="sidebarUserName">用户</strong>
+            <span id="sidebarUserRoleBadge" class="role-badge hidden">管理员</span>
+          </div>
+          <div id="sidebarUserHandle" class="user-mini-handle">@user</div>
+        </div>
+      </div>
+
+      <!-- Bottom Utility Bar -->
+      <div class="sidebar-footer">
+        <button id="openGuidesBtn" class="footer-tool-btn" title="各大邮箱授权码与 IMAP 配置指引">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z"/><path d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z"/></svg>
+          <span>配置指引</span>
+        </button>
+        <button id="openRulesBtn" class="footer-tool-btn" title="智能分类与自动化规则">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3"/></svg>
+          <span>智能规则</span>
+        </button>
+        <button id="openStatsBtn" class="footer-tool-btn" title="多邮箱统计与同步日志">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/></svg>
+          <span>数据看板</span>
+        </button>
+        <button id="openSettingsBtn" class="footer-tool-btn" title="系统设置、演示数据与部署安全">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09c-.66 0-1.25.4-1.51 1z"/></svg>
+          <span>系统设置</span>
+        </button>
+      </div>
+    </aside>
+
+    <!-- Full-Width Main Mail Workspace (Gmail Style) -->
+    <main class="main-workspace">
+      <!-- Top Gmail-Style Search & Account Switch Bar -->
+      <header class="topbar">
+        <button id="mobileMenuBtn" class="icon-btn mobile-only" aria-label="打开菜单">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
+        </button>
+
+        <div class="gmail-search-box">
+          <svg class="search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+          <input type="text" id="searchInput" placeholder="在邮件中搜索发件人、主题、正文或验证码... (/)" />
+          <button id="clearSearchBtn" class="icon-btn xs hidden" title="清除搜索">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+          </button>
+        </div>
+
+        <div class="topbar-actions">
+          <button id="topAddAccountBtn" class="btn btn-soft btn-sm">+ 接入邮箱</button>
+          <button id="syncAllBtn" class="btn btn-primary btn-sm" title="同步邮箱">
+            <svg class="sync-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg>
+            <span id="syncBtnLabel">同步邮件</span>
+          </button>
+        </div>
+      </header>
+
+      <!-- Mailbox Switcher Row (Click any mailbox for exclusive single-mailbox view) -->
+      <div class="switcher-strip">
+        <div id="mailboxSwitcherBar" class="mailbox-switcher" aria-label="快速切换单独查看某个邮箱"></div>
+        <button id="exitSingleAccountBtn" class="btn btn-xs btn-soft hidden">← 返回全部邮箱</button>
+      </div>
+
+      <!-- Rounded Mail Card Surface (Switches between Full-Width Mail List & Full-Width Reader) -->
+      <div class="workspace-card">
+        <!-- ==================== VIEW A: FULL-WIDTH MAIL LIST ==================== -->
+        <section id="listView" class="list-view">
+          <!-- Gmail-Style Action Toolbar -->
+          <div class="gmail-toolbar">
+            <div class="gmail-toolbar-left">
+              <label class="select-all-wrap" title="全选 / 取消全选">
+                <input type="checkbox" id="bulkSelectAll" />
+              </label>
+
+              <!-- Bulk Actions (shown whenever >= 1 message is checked) -->
+              <div id="bulkBar" class="bulk-inline-actions hidden">
+                <span id="bulkSelectedCount" class="bulk-count-pill">已选 0 封</span>
+                <button class="btn btn-xs btn-ghost" data-bulk="mark_read" title="全部标为已读">标为已读</button>
+                <button class="btn btn-xs btn-ghost" data-bulk="mark_unread" title="全部标为未读">标为未读</button>
+                <button class="btn btn-xs btn-ghost" data-bulk="star" title="全部加星标">加星标</button>
+                <button class="btn btn-xs btn-danger-ghost" data-bulk="trash" title="移入回收站">删除</button>
+              </div>
+
+              <!-- Standard View Header & Quick Filters (shown when nothing checked) -->
+              <div id="normalToolbarGroup" class="normal-toolbar-group">
+                <h2 id="listTitle" class="toolbar-view-title">收件箱</h2>
+                <div id="filterBar" class="filter-chips">
+                  <button class="chip active" data-filter="all">全部</button>
+                  <button class="chip" data-filter="unread">未读</button>
+                  <button class="chip" data-filter="starred">星标</button>
+                  <button class="chip" data-filter="attachments">含附件</button>
+                  <button id="clearActiveScopeBtn" class="chip chip-reset hidden">清除筛选 ×</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="gmail-toolbar-right">
+              <span id="listSubtitle" class="list-count-text">共 0 封邮件</span>
+            </div>
+          </div>
+
+          <!-- Single-Mailbox Focused Banner (slim strip when exclusively viewing one mailbox) -->
+          <div id="singleAccountBanner" class="single-account-banner hidden">
+            <div class="single-account-info">
+              <span id="singleAccountChip" class="provider-pill-xs">QQ</span>
+              <strong id="singleAccountTitle">单独查看</strong>
+              <span id="singleAccountEmail" class="single-account-email"></span>
+            </div>
+            <button id="exitSingleAccountBannerBtn" class="text-btn primary">返回查看全部邮箱</button>
+          </div>
+
+          <!-- Demo Mode Strip (only when no real account connected yet) -->
+          <div id="demoBanner" class="demo-banner hidden">
+            <span>当前为多邮箱演示数据（含 6 家主流邮箱示例）· 可在左下角「系统设置」中一键清空</span>
+            <button id="demoBannerAddBtn" class="text-btn primary">立即接入真实邮箱 →</button>
+          </div>
+
+          <!-- Gmail-Style Smart Category Tabs (Primary / OTP / Bill / Security / Work / Newsletter) -->
+          <div id="categoryTabsBar" class="category-tabs-bar"></div>
+
+          <!-- Full-Width Scrollable Email Rows -->
+          <div id="messageList" class="gmail-mail-list"></div>
+        </section>
+
+        <!-- ==================== VIEW B: FULL-WIDTH EMAIL READER ==================== -->
+        <section id="readerView" class="reader-view hidden">
+          <!-- Reader Sticky Toolbar -->
+          <div class="reader-toolbar">
+            <div class="toolbar-left">
+              <button id="backToListBtn" class="btn btn-soft btn-sm" title="返回邮件列表 (Esc)">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="19" y1="12" x2="5" y2="12"/><polyline points="12 19 5 12 12 5"/></svg>
+                <span>返回列表</span>
+              </button>
+              <span class="toolbar-divider"></span>
+              <button id="detailStarBtn" class="icon-btn" title="加星标 / 取消星标 (S)">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>
+              </button>
+              <button id="detailUnreadBtn" class="icon-btn" title="标记为未读并返回">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7"/></svg>
+              </button>
+              <button id="detailHeadersBtn" class="icon-btn" title="查看原始邮件头">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>
+              </button>
+              <button id="detailRestoreBtn" class="btn btn-soft btn-xs hidden">移回收件箱</button>
+              <button id="detailDeleteBtn" class="icon-btn danger" title="移入回收站">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>
+              </button>
+              <select id="detailCategorySelect" class="select-compact" title="更改智能分类"></select>
+            </div>
+
+            <div class="toolbar-right">
+              <span id="readerPositionText" class="reader-pos-text"></span>
+              <button id="prevMsgBtn" class="icon-btn" title="上一封 (K)">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="15 18 9 12 15 6"/></svg>
+              </button>
+              <button id="nextMsgBtn" class="icon-btn" title="下一封 (J)">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="9 18 15 12 9 6"/></svg>
+              </button>
+              <span class="toolbar-divider"></span>
+              <button id="replyBtn" class="btn btn-primary btn-sm" title="回复 (R)">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="9 17 4 12 9 7"/><path d="M20 18v-2a4 4 0 0 0-4-4H4"/></svg>
+                <span>回复</span>
+              </button>
+              <button id="replyAllBtn" class="btn btn-soft btn-sm">回复全部</button>
+              <button id="forwardBtn" class="btn btn-ghost btn-sm">转发</button>
+            </div>
+          </div>
+
+          <!-- Full-Width Scrollable Reader Content -->
+          <div class="reader-scroll">
+            <div class="reader-container">
+              <!-- OTP One-Click Banner -->
+              <div id="otpBanner" class="otp-banner hidden">
+                <div class="otp-banner-left">
+                  <span class="otp-label">已智能识别验证码</span>
+                  <span id="otpCodeValue" class="otp-code">000000</span>
+                </div>
+                <button id="copyOtpBtn" class="btn btn-primary btn-sm">一键复制验证码</button>
+              </div>
+
+              <!-- Privacy Remote Image Banner -->
+              <div id="remoteImageBanner" class="privacy-banner hidden">
+                <span>为防止追踪像素泄露隐私，已拦截本邮件中的远程图片。</span>
+                <button id="allowRemoteImagesBtn" class="btn btn-xs btn-soft">本次显示远程图片</button>
+              </div>
+
+              <!-- Subject & Sender Header -->
+              <div class="detail-header">
+                <div class="detail-title-row">
+                  <h1 id="detailSubject" class="detail-subject"></h1>
+                  <div id="detailBadges" class="detail-badges"></div>
+                </div>
+                <div class="detail-sender-row">
+                  <div id="detailAvatar" class="avatar"></div>
+                  <div class="detail-sender-meta">
+                    <div class="sender-line">
+                      <strong id="detailSenderName"></strong>
+                      <span id="detailSenderEmail" class="muted"></span>
+                    </div>
+                    <div class="recipient-line">
+                      <span id="detailRecipients"></span>
+                      <span id="detailCc" class="muted"></span>
+                    </div>
+                  </div>
+                  <div class="detail-time-box">
+                    <div id="detailDate" class="detail-date"></div>
+                    <div id="detailAccountPill" class="provider-pill"></div>
+                  </div>
+                </div>
+                <pre id="detailRawHeaders" class="raw-headers hidden"></pre>
+              </div>
+
+              <!-- Attachments -->
+              <div id="detailAttachments" class="attachments-strip hidden"></div>
+
+              <!-- Email Body -->
+              <div id="detailBodyWrap" class="detail-body-wrap"></div>
+
+              <!-- Quick Reply Bar -->
+              <div class="quick-reply-bar">
+                <button id="quickReplyTrigger" class="quick-reply-trigger">
+                  <span>点击快速回复此邮件...</span>
+                  <kbd>R</kbd>
+                </button>
+              </div>
+            </div>
+          </div>
+        </section>
+      </div>
+    </main>
+  </div>
+
+  <!-- Mobile Sidebar Backdrop -->
+  <div id="sidebarBackdrop" class="modal-backdrop hidden"></div>
+
+  <!-- ==================== MODALS ==================== -->
+
+  <!-- 1. Add / Edit Account Modal -->
+  <div id="accountModal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-dialog modal-xl">
+      <div class="modal-header">
+        <div>
+          <h3 id="accountModalTitle">添加邮箱账号</h3>
+          <p class="modal-subtitle">通过标准 IMAP / SMTP 加密协议接入，授权码采用本地加密存储，无需向邮箱服务商报备</p>
+        </div>
+        <button class="icon-btn modal-close" data-close="accountModal">×</button>
+      </div>
+      <div class="modal-body account-wizard-grid">
+        <div class="wizard-left">
+          <div class="provider-tabs">
+            <button type="button" class="chip active" data-region="all">全部 (12)</button>
+            <button type="button" class="chip" data-region="domestic">国内主流</button>
+            <button type="button" class="chip" data-region="international">国际主流</button>
+            <button type="button" class="chip" data-region="custom">自定义</button>
+          </div>
+          <div id="providerPickerGrid" class="provider-grid"></div>
+
+          <form id="accountForm" class="stack-form">
+            <input type="hidden" id="accEditId" />
+            <input type="hidden" id="accProviderId" value="qq" />
+            <div class="form-row-2">
+              <div class="form-group">
+                <label for="accEmail">邮箱地址 *</label>
+                <input type="email" id="accEmail" placeholder="例如：name@qq.com 或 name@gmail.com" required />
+              </div>
+              <div class="form-group">
+                <label for="accDisplayName">显示名称</label>
+                <input type="text" id="accDisplayName" placeholder="发信时显示的昵称或备注" />
+              </div>
+            </div>
+            <div class="form-group">
+              <label for="accPassword">
+                <span id="accPasswordLabel">授权码 / 客户端专用密码</span> *
+                <span id="accPasswordHint" class="label-hint">（修改账号时留空则保持原密码不变）</span>
+              </label>
+              <div class="password-input-wrap">
+                <input type="password" id="accPassword" placeholder="请输入 16 位授权码或应用专用密码" autocomplete="new-password" />
+                <button type="button" id="toggleAccPwdBtn" class="text-btn">显示</button>
+              </div>
+            </div>
+
+            <details id="advancedServerDetails" class="advanced-box">
+              <summary>服务器高级设置（IMAP / SMTP 主机与端口，已自动填充）</summary>
+              <div class="form-row-3">
+                <div class="form-group">
+                  <label for="accImapHost">IMAP 服务器</label>
+                  <input type="text" id="accImapHost" placeholder="imap.qq.com" />
+                </div>
+                <div class="form-group">
+                  <label for="accImapPort">IMAP 端口</label>
+                  <input type="number" id="accImapPort" value="993" />
+                </div>
+                <div class="form-group">
+                  <label for="accImapSec">加密方式</label>
+                  <select id="accImapSec">
+                    <option value="ssl">SSL/TLS (推荐)</option>
+                    <option value="starttls">STARTTLS</option>
+                    <option value="none">无加密</option>
+                  </select>
+                </div>
+              </div>
+              <div class="form-row-3">
+                <div class="form-group">
+                  <label for="accSmtpHost">SMTP 服务器</label>
+                  <input type="text" id="accSmtpHost" placeholder="smtp.qq.com" />
+                </div>
+                <div class="form-group">
+                  <label for="accSmtpPort">SMTP 端口</label>
+                  <input type="number" id="accSmtpPort" value="465" />
+                </div>
+                <div class="form-group">
+                  <label for="accSmtpSec">加密方式</label>
+                  <select id="accSmtpSec">
+                    <option value="ssl">SSL/TLS (推荐)</option>
+                    <option value="starttls">STARTTLS</option>
+                    <option value="none">无加密</option>
+                  </select>
+                </div>
+              </div>
+            </details>
+
+            <div id="testConnResult" class="test-result hidden"></div>
+
+            <div class="modal-footer-inline">
+              <button type="button" id="deleteAccountBtn" class="btn btn-danger-ghost hidden">删除此邮箱</button>
+              <div class="footer-right-btns">
+                <button type="button" id="testConnBtn" class="btn btn-soft">测试 IMAP / SMTP 连接</button>
+                <button type="submit" id="saveAccountBtn" class="btn btn-primary">保存并立即同步</button>
+              </div>
+            </div>
+          </form>
+        </div>
+
+        <!-- Contextual Provider Setup Guide -->
+        <aside class="wizard-right">
+          <div id="wizardGuideCard" class="guide-panel"></div>
+        </aside>
+      </div>
+    </div>
+  </div>
+
+  <!-- 2. Compose / Reply / Forward Modal -->
+  <div id="composeModal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-dialog modal-lg">
+      <div class="modal-header">
+        <h3 id="composeTitle">写新邮件</h3>
+        <button class="icon-btn modal-close" data-close="composeModal">×</button>
+      </div>
+      <form id="composeForm" class="compose-form">
+        <input type="hidden" id="composeDraftId" />
+        <input type="hidden" id="composeInReplyTo" />
+        <div class="compose-fields">
+          <div class="compose-row">
+            <label for="composeFrom">发件账号</label>
+            <select id="composeFrom" required></select>
+          </div>
+          <div class="compose-row">
+            <label for="composeTo">收件人</label>
+            <input type="text" id="composeTo" placeholder="多个地址用英文逗号隔开，如 a@qq.com, b@gmail.com" required />
+            <button type="button" id="toggleCcBccBtn" class="text-btn">抄送/密送</button>
+          </div>
+          <div id="composeCcRow" class="compose-row hidden">
+            <label for="composeCc">抄送 Cc</label>
+            <input type="text" id="composeCc" placeholder="可选，多个地址用逗号隔开" />
+          </div>
+          <div id="composeBccRow" class="compose-row hidden">
+            <label for="composeBcc">密送 Bcc</label>
+            <input type="text" id="composeBcc" placeholder="可选，收件人彼此不可见" />
+          </div>
+          <div class="compose-row">
+            <label for="composeSubject">邮件主题</label>
+            <input type="text" id="composeSubject" placeholder="请输入邮件主题" required />
+          </div>
+        </div>
+
+        <div class="editor-toolbar">
+          <button type="button" class="tool-btn" data-cmd="bold" title="加粗"><strong>B</strong></button>
+          <button type="button" class="tool-btn" data-cmd="italic" title="斜体"><em>I</em></button>
+          <button type="button" class="tool-btn" data-cmd="underline" title="下划线"><u>U</u></button>
+          <span class="toolbar-sep"></span>
+          <button type="button" class="tool-btn" data-cmd="insertUnorderedList" title="无序列表">• 列表</button>
+          <button type="button" class="tool-btn" data-cmd="insertOrderedList" title="有序列表">1. 列表</button>
+          <button type="button" class="tool-btn" id="insertLinkBtn" title="插入链接">链接</button>
+          <button type="button" class="tool-btn" data-cmd="removeFormat" title="清除格式">清除格式</button>
+          <span class="toolbar-spacer"></span>
+          <label class="tool-btn upload-trigger" title="添加附件（支持多选，单个建议 ≤ 20MB）">
+            <input type="file" id="composeFileInput" multiple hidden />
+            📎 添加附件
+          </label>
+        </div>
+
+        <div id="composeEditor" class="compose-editor" contenteditable="true" data-placeholder="在此输入邮件正文内容..."></div>
+        <div id="composeAttachments" class="compose-att-list hidden"></div>
+
+        <div class="modal-footer">
+          <div class="compose-footer-left">
+            <button type="button" id="saveDraftBtn" class="btn btn-soft">存为草稿</button>
+            <button type="button" id="discardDraftBtn" class="btn btn-ghost">放弃</button>
+          </div>
+          <button type="submit" id="sendMailBtn" class="btn btn-primary">发送邮件</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- 3. Provider Setup Guides Hub Modal -->
+  <div id="guidesModal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-dialog modal-xl">
+      <div class="modal-header">
+        <div>
+          <h3>主流邮箱 IMAP / SMTP 与授权码配置指南</h3>
+          <p class="modal-subtitle">涵盖国内（QQ、163、126、阿里、新浪、企业邮）与国际（Gmail、Outlook、iCloud、Yahoo）完整配置步骤</p>
+        </div>
+        <button class="icon-btn modal-close" data-close="guidesModal">×</button>
+      </div>
+      <div id="guidesModalBody" class="modal-body guides-grid"></div>
+    </div>
+  </div>
+
+  <!-- 4. Smart Rules Manager Modal -->
+  <div id="rulesModal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-dialog modal-lg">
+      <div class="modal-header">
+        <div>
+          <h3>智能分类与聚合规则</h3>
+          <p class="modal-subtitle">系统内置验证码（含一键提取）、账单发票、安全通知、工作协作与订阅识别，并支持添加优先自定义规则</p>
+        </div>
+        <button class="icon-btn modal-close" data-close="rulesModal">×</button>
+      </div>
+      <div class="modal-body">
+        <form id="ruleForm" class="rule-create-card">
+          <h4>新建自定义规则</h4>
+          <div class="form-row-3">
+            <div class="form-group">
+              <label for="ruleName">规则名称</label>
+              <input type="text" id="ruleName" placeholder="例如：银行账单归类" required />
+            </div>
+            <div class="form-group">
+              <label for="ruleField">匹配字段</label>
+              <select id="ruleField">
+                <option value="any">任意字段</option>
+                <option value="sender">发件人</option>
+                <option value="subject">邮件主题</option>
+                <option value="body">正文内容</option>
+              </select>
+            </div>
+            <div class="form-group">
+              <label for="ruleOperator">匹配方式</label>
+              <select id="ruleOperator">
+                <option value="contains">包含关键词</option>
+                <option value="equals">完全等于</option>
+                <option value="regex">正则表达式</option>
+              </select>
+            </div>
+          </div>
+          <div class="form-row-2">
+            <div class="form-group">
+              <label for="ruleValue">匹配内容 *</label>
+              <input type="text" id="ruleValue" placeholder="如：@cmbchina.com 或 报销单" required />
+            </div>
+            <div class="form-group">
+              <label for="ruleCategory">归类到标签</label>
+              <select id="ruleCategory"></select>
+            </div>
+          </div>
+          <div class="rule-checkboxes">
+            <label><input type="checkbox" id="ruleAutoStar" /> 命中后自动标星</label>
+            <label><input type="checkbox" id="ruleAutoRead" /> 命中后自动标为已读</label>
+            <button type="submit" class="btn btn-primary btn-sm">添加并立即生效</button>
+          </div>
+        </form>
+
+        <div class="rules-list-header">
+          <h4>已启用的自定义规则</h4>
+          <button id="reclassifyAllBtn" class="btn btn-soft btn-sm">重新归类全部本地邮件</button>
+        </div>
+        <div id="rulesList" class="rules-list"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 5. Analytics Dashboard Modal -->
+  <div id="statsModal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-dialog modal-lg">
+      <div class="modal-header">
+        <div>
+          <h3>多邮箱数据看板与同步日志</h3>
+          <p class="modal-subtitle">统一查看所有邮箱未读分布、分类构成、本地 SQLite 缓存占用与近期同步记录</p>
+        </div>
+        <button class="icon-btn modal-close" data-close="statsModal">×</button>
+      </div>
+      <div id="statsModalBody" class="modal-body"></div>
+    </div>
+  </div>
+
+  <!-- 6. Settings & Deployment Security Modal -->
+  <div id="settingsModal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-dialog modal-lg">
+      <div class="modal-header">
+        <div>
+          <h3>系统设置、演示模式与公网部署安全</h3>
+          <p class="modal-subtitle">管理隐私选项、演示账号以及上传公网服务器所需的访问密码锁</p>
+        </div>
+        <button class="icon-btn modal-close" data-close="settingsModal">×</button>
+      </div>
+      <div class="modal-body settings-stack">
+        <div class="setting-card">
+          <h4>阅读与同步偏好</h4>
+          <div class="setting-row">
+            <div>
+              <strong>拦截远程图片（防追踪像素）</strong>
+              <p class="muted">默认拦截 HTML 邮件中的外部图片请求，保护阅读隐私，单封邮件可随时放行。</p>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="settingBlockImages" />
+              <span class="slider"></span>
+            </label>
+          </div>
+          <div class="setting-row">
+            <div>
+              <strong>单次同步最新邮件数量</strong>
+              <p class="muted">每个真实邮箱每次 IMAP 同步拉取的最新邮件上限。</p>
+            </div>
+            <select id="settingSyncLimit" class="select-compact">
+              <option value="20">最新 20 封</option>
+              <option value="40">最新 40 封</option>
+              <option value="80">最新 80 封</option>
+              <option value="120">最新 120 封</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="setting-card">
+          <div class="sec-card-header">
+            <h4>安全防护体检中心</h4>
+            <span id="securityScoreBadge" class="sec-score-badge">检测中...</span>
+          </div>
+          <div id="securityChecksList" class="sec-checks-list"></div>
+          <div id="securityAuditWrap" class="sec-audit-wrap hidden">
+            <div class="sec-audit-title">近期安全审计日志</div>
+            <div id="securityAuditList" class="sec-audit-list"></div>
+          </div>
+        </div>
+
+        <div class="setting-card">
+          <h4>当前账号与密码安全</h4>
+          <p class="muted" id="authStatusDesc">每个注册用户均拥有完全独立的邮箱、邮件、附件与规则空间，数据严格隔离。</p>
+          <form id="accessPasswordForm" class="stack-form" style="margin-top:10px;">
+            <input type="password" id="currentAccessPassword" placeholder="请输入当前登录密码" autocomplete="current-password" required />
+            <div class="inline-form" style="margin-top:0;">
+              <input type="password" id="newAccessPassword" placeholder="输入新登录密码（≥8位，含字母与数字）" autocomplete="new-password" required />
+              <button type="submit" class="btn btn-primary btn-sm">修改密码</button>
+            </div>
+          </form>
+          <div id="revokeSessionsWrap" class="btn-row">
+            <button type="button" id="revokeSessionsBtn" class="btn btn-danger-ghost btn-sm">强制注销我的其他设备会话</button>
+          </div>
+        </div>
+
+        <div id="adminPanelCard" class="setting-card hidden">
+          <div class="sec-card-header">
+            <h4>管理员 · 多用户管控</h4>
+            <span class="role-badge">ADMIN</span>
+          </div>
+          <div class="setting-row">
+            <div>
+              <strong>开放新用户自由注册</strong>
+              <p class="muted">关闭后仅现有用户可登录，禁止陌生人自行注册新账号。</p>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="adminAllowRegToggle" />
+              <span class="slider"></span>
+            </label>
+          </div>
+          <div id="adminUsersList" class="admin-users-list"></div>
+        </div>
+
+        <div class="setting-card">
+          <h4>公网上传与自动 HTTPS 满防部署套件</h4>
+          <p class="muted">项目已内置 Caddy 自动 HTTPS 编排（<code>docker-compose.prod.yml</code>）、一键部署脚本（<code>deploy.sh</code>）与防隐私泄露打包脚本（<code>pack-for-upload.ps1</code>）。公网以 <code>0.0.0.0</code> 启动时会自动强制开启访问密码锁，绝不裸奔暴露。</p>
+          <div class="deploy-cmd-box">
+            <code id="deployCmdText">unzip omnimail-upload-bundle.zip -d omnimail &amp;&amp; cd omnimail &amp;&amp; bash deploy.sh</code>
+            <button type="button" id="copyDeployCmdBtn" class="btn btn-xs btn-soft">复制命令</button>
+          </div>
+        </div>
+
+        <div class="setting-card">
+          <h4>演示模式数据管理</h4>
+          <p class="muted">体验完成后可一键清除全部 6 个演示邮箱，仅保留您自己接入的真实邮箱；也可随时重置演示数据。</p>
+          <div class="btn-row">
+            <button type="button" id="clearDemoBtn" class="btn btn-soft btn-sm">清空演示账号与演示邮件</button>
+            <button type="button" id="resetDemoBtn" class="btn btn-ghost btn-sm">重新载入演示数据</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 7. Attachment Preview Modal -->
+  <div id="previewModal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-dialog modal-lg">
+      <div class="modal-header">
+        <h3 id="previewFileName">附件预览</h3>
+        <div class="preview-header-actions">
+          <a id="previewDownloadLink" class="btn btn-primary btn-sm" download>下载附件</a>
+          <button class="icon-btn modal-close" data-close="previewModal">×</button>
+        </div>
+      </div>
+      <div id="previewModalBody" class="modal-body preview-body"></div>
+    </div>
+  </div>
+
+  <!-- Toast Container -->
+  <div id="toastContainer" class="toast-container"></div>
+
+  <script src="/js/api.js"></script>
+  <script src="/js/utils.js"></script>
+  <script src="/js/app.js"></script>
+</body>
+</html>
