@@ -1024,6 +1024,108 @@ def save_message_with_attachments(
         return msg_id, True
 
 
+def save_messages_batch(
+    user_id: int,
+    items: List[Tuple[Dict[str, Any], List[Dict[str, Any]]]],
+) -> int:
+    """Classify outside the write lock and insert an entire batch in one SQLite transaction."""
+    if not items:
+        return 0
+
+    rules = list_rules(user_id)
+    now = utc_now_iso()
+    prepared: List[Tuple[Dict[str, Any], List[Dict[str, Any]], int, int, str, Optional[str], Optional[str], str, str]] = []
+
+    for msg_data, attachments in items:
+        sender_combined = f"{msg_data.get('sender_name', '')} <{msg_data.get('sender_email', '')}>"
+        cat, otp, effects = classify_message(
+            sender_combined,
+            msg_data.get("subject", ""),
+            msg_data.get("body_text", ""),
+            rules,
+        )
+        if msg_data.get("category"):
+            cat = msg_data["category"]
+        if msg_data.get("otp_code"):
+            otp = msg_data["otp_code"]
+
+        is_starred = 1 if (msg_data.get("is_starred") or effects["auto_star"]) else 0
+        is_read = 1 if (msg_data.get("is_read") or effects["auto_read"]) else 0
+        att_list = attachments or []
+        remote_uid = msg_data.get("remote_uid") or ""
+        remote_folder = msg_data.get("remote_folder") or msg_data.get("folder") or "INBOX"
+        prepared.append((msg_data, att_list, is_read, is_starred, cat, otp, effects["matched_rule"], remote_uid, remote_folder))
+
+    inserted_count = 0
+    with get_conn() as conn:
+        for msg_data, att_list, is_read, is_starred, cat, otp, matched_rule, remote_uid, remote_folder in prepared:
+            if remote_uid:
+                existing = conn.execute(
+                    "SELECT id FROM messages WHERE account_id = ? AND remote_folder = ? AND remote_uid = ?",
+                    (msg_data["account_id"], remote_folder, remote_uid),
+                ).fetchone()
+                if existing:
+                    continue
+
+            cur = conn.execute(
+                """
+                INSERT INTO messages (
+                    account_id, remote_uid, message_id, folder, remote_folder,
+                    sender_name, sender_email, recipients, cc,
+                    subject, snippet, body_text, body_html, raw_headers,
+                    date_iso, is_read, is_starred, has_attachments,
+                    category, otp_code, matched_rule, in_reply_to, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    msg_data["account_id"],
+                    remote_uid,
+                    msg_data.get("message_id", ""),
+                    msg_data.get("folder", "INBOX"),
+                    remote_folder,
+                    msg_data.get("sender_name", ""),
+                    msg_data.get("sender_email", ""),
+                    msg_data.get("recipients", ""),
+                    msg_data.get("cc", ""),
+                    msg_data.get("subject", "(无主题)"),
+                    msg_data.get("snippet", ""),
+                    msg_data.get("body_text", ""),
+                    msg_data.get("body_html", ""),
+                    msg_data.get("raw_headers", ""),
+                    msg_data.get("date_iso", now),
+                    is_read,
+                    is_starred,
+                    1 if att_list else 0,
+                    cat,
+                    otp,
+                    matched_rule,
+                    msg_data.get("in_reply_to", ""),
+                    now,
+                ),
+            )
+            msg_id = cur.lastrowid
+            inserted_count += 1
+
+            for att in att_list:
+                conn.execute(
+                    """
+                    INSERT INTO attachments (
+                        message_id, filename, content_type, size_bytes, storage_path, content_id, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        msg_id,
+                        att["filename"],
+                        att.get("content_type", "application/octet-stream"),
+                        att.get("size_bytes", 0),
+                        att["storage_path"],
+                        att.get("content_id", ""),
+                        now,
+                    ),
+                )
+    return inserted_count
+
+
 def list_messages(
     user_id: int,
     folder: str = "INBOX",
@@ -1274,7 +1376,8 @@ def get_attachment(user_id: int, attachment_id: int) -> Optional[Dict[str, Any]]
     with get_readonly_conn() as conn:
         row = conn.execute(
             """
-            SELECT att.* FROM attachments att
+            SELECT att.*, m.account_id, m.remote_folder, m.remote_uid
+            FROM attachments att
             JOIN messages m ON m.id = att.message_id
             JOIN accounts a ON a.id = m.account_id
             WHERE att.id = ? AND a.user_id = ?
@@ -1282,6 +1385,14 @@ def get_attachment(user_id: int, attachment_id: int) -> Optional[Dict[str, Any]]
             (attachment_id, user_id),
         ).fetchone()
         return dict(row) if row else None
+
+
+def update_attachment_storage(attachment_id: int, storage_path: str, size_bytes: int) -> None:
+    with get_conn() as conn:
+        conn.execute(
+            "UPDATE attachments SET storage_path = ?, size_bytes = ? WHERE id = ?",
+            (storage_path, int(size_bytes), attachment_id),
+        )
 
 
 # ---------------- Drafts (Strictly User-Scoped) ----------------
