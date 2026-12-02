@@ -1,0 +1,17 @@
+services:
+  - type: web
+    name: omnimail
+    runtime: docker
+    plan: free
+    healthCheckPath: /api/health
+    envVars:
+      - key: MAILHUB_HOST
+        value: "0.0.0.0"
+      - key: MAILHUB_TRUST_PROXY
+        value: "true"
+      - key: MAILHUB_COOKIE_SECURE
+        value: "true"
+      - key: MAILHUB_ALLOW_REGISTRATION
+        value: "true"
+      - key: MAILHUB_SECRET_KEY
+        generateValue: true
