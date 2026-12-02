@@ -1,0 +1,15 @@
+services:
+  omnimail:
+    build: .
+    container_name: omnimail
+    restart: unless-stopped
+    ports:
+      - "8765:8765"
+    environment:
+      MAILHUB_HOST: "0.0.0.0"
+      MAILHUB_PORT: "8765"
+      # 公网部署强烈建议设置强随机加密密钥与网页访问密码：
+      # MAILHUB_SECRET_KEY: "请替换为32位以上随机字符串"
+      # MAILHUB_ACCESS_PASSWORD: "请替换为高强度访问密码"
+    volumes:
+      - ./data:/app/data

@@ -1,0 +1,51 @@
+# OmniMail 公网满防生产编排（自动 HTTPS + 强制最后一道防护 + 内网隔离后端）
+# 启动命令：bash deploy.sh  或  docker compose -f docker-compose.prod.yml up -d --build
+
+services:
+  omnimail:
+    build: .
+    container_name: omnimail
+    restart: unless-stopped
+    # 后端仅在 Docker 内部网络暴露，禁止公网绕过 HTTPS 直接访问 8765 端口
+    expose:
+      - "8765"
+    env_file:
+      - .env
+    environment:
+      MAILHUB_HOST: "0.0.0.0"
+      MAILHUB_PORT: "8765"
+      MAILHUB_REQUIRE_AUTH: "true"
+      MAILHUB_TRUST_PROXY: "true"
+      MAILHUB_COOKIE_SECURE: "true"
+    volumes:
+      - ./data:/app/data
+    networks:
+      - omnimail_net
+
+  caddy:
+    image: caddy:2-alpine
+    container_name: omnimail-caddy
+    restart: unless-stopped
+    depends_on:
+      omnimail:
+        condition: service_healthy
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    env_file:
+      - .env
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    networks:
+      - omnimail_net
+
+volumes:
+  caddy_data:
+  caddy_config:
+
+networks:
+  omnimail_net:
+    driver: bridge

@@ -1,0 +1,17 @@
+# OmniMail 自动 HTTPS 反向代理配置（Caddy v2）
+# 在 .env 中设置 MAILHUB_DOMAIN=mail.yourdomain.com 即可自动申请并续期 Let's Encrypt SSL 证书
+
+{$MAILHUB_DOMAIN} {
+    encode zstd gzip
+
+    request_body {
+        max_size 30MB
+    }
+
+    reverse_proxy omnimail:8765 {
+        header_up Host {http.request.host}
+        header_up X-Real-IP {remote_host}
+        header_up X-Forwarded-For {remote_host}
+        header_up X-Forwarded-Proto {scheme}
+    }
+}
