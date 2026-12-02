@@ -261,6 +261,11 @@
       wipeWorkspaceOnLogout();
       showAuthOverlay("login");
     });
+    window.addEventListener("pageshow", (e) => {
+      if (e.persisted && State.user) {
+        runSyncFlow({ auto: true });
+      }
+    });
 
     try {
       const auth = await API.authStatus();
@@ -273,6 +278,7 @@
       }
       State.user = auth.user;
       await loadBootstrapAndMessages();
+      runSyncFlow({ auto: true });
     } catch (err) {
       Utils.toast(`初始化失败：${err.message}`, "error");
     }
@@ -431,7 +437,9 @@
     $("inboxNavLabel").textContent = "收件箱";
     $("exitSingleAccountSidebarBtn").classList.toggle("hidden", !activeAcc);
     $("exitSingleAccountBtn").classList.toggle("hidden", !activeAcc);
-    $("syncBtnLabel").textContent = activeAcc ? "同步此邮箱" : "同步邮件";
+    if (!isSyncFlowRunning) {
+      $("syncBtnLabel").textContent = activeAcc ? "同步此邮箱" : "同步邮件";
+    }
 
     document.querySelectorAll(".nav-item[data-folder]").forEach((btn) => {
       const isMatch = btn.dataset.folder === State.folder && !State.category;
@@ -1504,6 +1512,7 @@
         hideAuthOverlay();
         await loadBootstrapAndMessages();
         Utils.toast(`欢迎回来，${res.user.display_name}！`, "success", 2200);
+        runSyncFlow({ auto: true });
       } catch (err) {
         $("authErrorMsg").textContent = err.message;
         $("authErrorMsg").classList.remove("hidden");
@@ -1710,72 +1719,8 @@
     });
 
     // Sync Button (Per-account parallel sync + live progressive streaming)
-    $("syncAllBtn").addEventListener("click", async () => {
-      const btn = $("syncAllBtn");
-      const icon = btn.querySelector(".sync-icon");
-      const label = $("syncBtnLabel");
-      btn.disabled = true;
-      icon.classList.add("spinning");
-      startSyncLivePolling();
-      try {
-        if (State.accountId) {
-          label.textContent = "同步中...";
-          const res = await API.syncAccount(State.accountId);
-          Utils.toast(res.ok ? (res.message || "该邮箱同步完成") : (res.error || "同步失败"), res.ok ? "success" : "error", 4000);
-        } else {
-          const realAccounts = State.accounts.filter((a) => a.is_enabled && !a.is_demo);
-          if (!realAccounts.length) {
-            Utils.toast("当前暂无需要联网同步的真实邮箱", "info");
-          } else {
-            let completed = 0;
-            let totalFetched = 0;
-            let failedCount = 0;
-            label.textContent = `同步中 0/${realAccounts.length}`;
-
-            await Promise.all(
-              realAccounts.map(async (acc) => {
-                try {
-                  const res = await API.syncAccount(acc.id);
-                  if (res && res.ok) {
-                    totalFetched += Number(res.fetched || 0);
-                  } else {
-                    failedCount += 1;
-                  }
-                } catch {
-                  failedCount += 1;
-                } finally {
-                  completed += 1;
-                  label.textContent = `同步中 ${completed}/${realAccounts.length}`;
-                  if (State.user) {
-                    invalidateCaches({ keepMessages: false });
-                    refreshCounts(false);
-                    if (State.viewMode === "list") loadCurrentList();
-                  }
-                }
-              })
-            );
-
-            Utils.toast(
-              failedCount
-                ? `同步完成：新增 ${totalFetched} 封，${failedCount} 个账号报错`
-                : `全部邮箱同步完成，新增 ${totalFetched} 封邮件`,
-              failedCount ? "error" : "success",
-              3800
-            );
-          }
-        }
-        if (State.user) {
-          invalidateCaches({ keepMessages: false });
-          await Promise.all([refreshCounts(false), loadCurrentList()]);
-        }
-      } catch (err) {
-        Utils.toast(`同步失败：${err.message}`, "error");
-      } finally {
-        stopSyncLivePolling();
-        btn.disabled = false;
-        icon.classList.remove("spinning");
-        label.textContent = State.accountId ? "同步此邮箱" : "同步邮件";
-      }
+    $("syncAllBtn").addEventListener("click", () => {
+      runSyncFlow({ auto: false, singleAccountId: State.accountId || null });
     });
 
     // Hover Prefetching & Infinite Scroll on Mail List
@@ -2470,18 +2415,107 @@
     });
   }
 
+  let isSyncFlowRunning = false;
   let activeSyncCount = 0;
   let syncPollTimer = null;
   let syncPollBusy = false;
   let lastSyncCountsSig = "";
 
   function resetSyncLivePolling() {
+    isSyncFlowRunning = false;
     activeSyncCount = 0;
     syncPollBusy = false;
     lastSyncCountsSig = "";
     if (syncPollTimer) {
       clearInterval(syncPollTimer);
       syncPollTimer = null;
+    }
+  }
+
+  async function runSyncFlow({ auto = false, singleAccountId = null } = {}) {
+    if (!State.user || isSyncFlowRunning) return;
+
+    const realAccounts = State.accounts.filter((a) => a.is_enabled && !a.is_demo);
+    if (!singleAccountId && !realAccounts.length) {
+      if (!auto) Utils.toast("当前暂无需要联网同步的真实邮箱", "info");
+      return;
+    }
+
+    const btn = $("syncAllBtn");
+    const icon = btn?.querySelector(".sync-icon");
+    const label = $("syncBtnLabel");
+    isSyncFlowRunning = true;
+    if (btn) btn.disabled = true;
+    if (icon) icon.classList.add("spinning");
+    startSyncLivePolling();
+
+    try {
+      if (singleAccountId) {
+        if (label) label.textContent = "同步中...";
+        const res = await API.syncAccount(singleAccountId);
+        if (!auto) {
+          Utils.toast(res.ok ? (res.message || "该邮箱同步完成") : (res.error || "同步失败"), res.ok ? "success" : "error", 4000);
+        }
+      } else {
+        let completed = 0;
+        let totalFetched = 0;
+        let failedCount = 0;
+        if (label) label.textContent = `同步中 0/${realAccounts.length}`;
+
+        await Promise.all(
+          realAccounts.map(async (acc) => {
+            try {
+              const res = await API.syncAccount(acc.id);
+              if (res && res.ok) {
+                totalFetched += Number(res.fetched || 0);
+              } else {
+                failedCount += 1;
+              }
+            } catch {
+              failedCount += 1;
+            } finally {
+              completed += 1;
+              if (label && isSyncFlowRunning) {
+                label.textContent = `同步中 ${completed}/${realAccounts.length}`;
+              }
+              if (State.user) {
+                invalidateCaches({ keepMessages: false });
+                refreshCounts(false);
+                if (State.viewMode === "list") loadCurrentList();
+              }
+            }
+          })
+        );
+
+        if (auto) {
+          if (totalFetched > 0) {
+            Utils.toast(`自动同步完成，新增 ${totalFetched} 封新邮件`, "success", 3000);
+          } else if (failedCount > 0) {
+            Utils.toast(`自动同步完成，${failedCount} 个邮箱连接异常`, "error", 3200);
+          }
+        } else {
+          Utils.toast(
+            failedCount
+              ? `同步完成：新增 ${totalFetched} 封，${failedCount} 个账号报错`
+              : `全部邮箱同步完成，新增 ${totalFetched} 封邮件`,
+            failedCount ? "error" : "success",
+            3800
+          );
+        }
+      }
+
+      if (State.user) {
+        invalidateCaches({ keepMessages: false });
+        await Promise.all([refreshCounts(false), loadCurrentList()]);
+      }
+    } catch (err) {
+      if (!auto) Utils.toast(`同步失败：${err.message}`, "error");
+    } finally {
+      isSyncFlowRunning = false;
+      stopSyncLivePolling();
+      if (btn) btn.disabled = false;
+      if (icon && activeSyncCount === 0) icon.classList.remove("spinning");
+      if (label) label.textContent = State.accountId ? "同步此邮箱" : "同步邮件";
     }
   }
 
