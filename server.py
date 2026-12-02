@@ -61,7 +61,14 @@ from backend.database import (
     update_rule,
 )
 from backend.demo_data import seed_demo_data
-from backend.mail_client import prepare_safe_html, send_email, sync_account, sync_remote_flag, test_connection
+from backend.mail_client import (
+    fetch_lazy_attachment,
+    prepare_safe_html,
+    send_email,
+    sync_account,
+    sync_remote_flag,
+    test_connection,
+)
 from backend.providers import PROVIDERS, detect_provider_by_email, get_provider
 from backend.security import (
     RATE_LIMITER,
@@ -583,11 +590,18 @@ class MailHubHandler(BaseHTTPRequestHandler):
                 if not att:
                     self.send_error(HTTPStatus.NOT_FOUND, "Attachment not found")
                     return
-                full = (ATTACHMENTS_DIR / att["storage_path"]).resolve()
-                if not str(full).startswith(str(ATTACHMENTS_DIR.resolve())) or not full.is_file():
-                    self.send_error(HTTPStatus.NOT_FOUND, "File missing")
-                    return
-                data = full.read_bytes()
+                storage_path = att["storage_path"] or ""
+                if storage_path.startswith("imap://"):
+                    data = fetch_lazy_attachment(uid, att)
+                    if data is None:
+                        self.send_error(HTTPStatus.NOT_FOUND, "Unable to fetch attachment from mail server")
+                        return
+                else:
+                    full = (ATTACHMENTS_DIR / storage_path).resolve()
+                    if not str(full).startswith(str(ATTACHMENTS_DIR.resolve())) or not full.is_file():
+                        self.send_error(HTTPStatus.NOT_FOUND, "File missing")
+                        return
+                    data = full.read_bytes()
                 ctype = (att["content_type"] or "application/octet-stream").lower()
                 download = qs.get("download", [""])[0].lower() in ("1", "true")
 
