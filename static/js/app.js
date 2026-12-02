@@ -215,6 +215,7 @@
   }
 
   function wipeWorkspaceOnLogout() {
+    resetSyncLivePolling();
     invalidateCaches({ keepMessages: false });
     State.user = null;
     State.accounts = [];
@@ -1708,36 +1709,72 @@
       await Promise.all([refreshCounts(false), loadCurrentList()]);
     });
 
-    // Sync Button
+    // Sync Button (Per-account parallel sync + live progressive streaming)
     $("syncAllBtn").addEventListener("click", async () => {
       const btn = $("syncAllBtn");
       const icon = btn.querySelector(".sync-icon");
+      const label = $("syncBtnLabel");
       btn.disabled = true;
       icon.classList.add("spinning");
+      startSyncLivePolling();
       try {
         if (State.accountId) {
+          label.textContent = "同步中...";
           const res = await API.syncAccount(State.accountId);
           Utils.toast(res.ok ? (res.message || "该邮箱同步完成") : (res.error || "同步失败"), res.ok ? "success" : "error", 4000);
         } else {
-          const res = await API.syncAll();
-          if (res.results && res.results.length) {
-            const failed = res.results.filter((r) => !r.ok);
+          const realAccounts = State.accounts.filter((a) => a.is_enabled && !a.is_demo);
+          if (!realAccounts.length) {
+            Utils.toast("当前暂无需要联网同步的真实邮箱", "info");
+          } else {
+            let completed = 0;
+            let totalFetched = 0;
+            let failedCount = 0;
+            label.textContent = `同步中 0/${realAccounts.length}`;
+
+            await Promise.all(
+              realAccounts.map(async (acc) => {
+                try {
+                  const res = await API.syncAccount(acc.id);
+                  if (res && res.ok) {
+                    totalFetched += Number(res.fetched || 0);
+                  } else {
+                    failedCount += 1;
+                  }
+                } catch {
+                  failedCount += 1;
+                } finally {
+                  completed += 1;
+                  label.textContent = `同步中 ${completed}/${realAccounts.length}`;
+                  if (State.user) {
+                    invalidateCaches({ keepMessages: false });
+                    refreshCounts(false);
+                    if (State.viewMode === "list") loadCurrentList();
+                  }
+                }
+              })
+            );
+
             Utils.toast(
-              failed.length ? `同步完成：新增 ${res.total_fetched} 封，${failed.length} 个账号报错` : `全部邮箱同步完成，新增 ${res.total_fetched} 封邮件`,
-              failed.length ? "error" : "success",
+              failedCount
+                ? `同步完成：新增 ${totalFetched} 封，${failedCount} 个账号报错`
+                : `全部邮箱同步完成，新增 ${totalFetched} 封邮件`,
+              failedCount ? "error" : "success",
               3800
             );
-          } else {
-            Utils.toast(res.message || "当前已是最新", "info");
           }
         }
-        invalidateCaches({ keepMessages: false });
-        await Promise.all([refreshCounts(false), loadCurrentList()]);
+        if (State.user) {
+          invalidateCaches({ keepMessages: false });
+          await Promise.all([refreshCounts(false), loadCurrentList()]);
+        }
       } catch (err) {
         Utils.toast(`同步失败：${err.message}`, "error");
       } finally {
+        stopSyncLivePolling();
         btn.disabled = false;
         icon.classList.remove("spinning");
+        label.textContent = State.accountId ? "同步此邮箱" : "同步邮件";
       }
     });
 
@@ -2101,18 +2138,21 @@
         if (editId) {
           await API.updateAccount(Number(editId), data);
           Utils.toast("邮箱设置已更新", "success");
+          closeModal("accountModal");
+          await refreshMeta();
+          await loadCurrentList();
         } else {
-          const res = await API.createAccount({ ...data, sync_now: true });
-          if (res.sync && !res.sync.ok) {
-            Utils.toast(`账号已保存，但首次同步失败：${res.sync.error}`, "error", 5000);
+          const res = await API.createAccount({ ...data, sync_now: false });
+          closeModal("accountModal");
+          await refreshMeta();
+          await loadCurrentList();
+          if (res.account && !res.account.is_demo) {
+            Utils.toast("邮箱接入成功！正在后台高速同步最新邮件...", "success", 2800);
+            triggerSingleSync(res.account.id, { silentStart: true });
           } else {
-            const count = res.sync?.fetched || 0;
-            Utils.toast(`邮箱接入成功！已同步 ${count} 封最新邮件`, "success");
+            Utils.toast("邮箱接入成功！", "success");
           }
         }
-        closeModal("accountModal");
-        await refreshMeta();
-        await loadCurrentList();
       } catch (err) {
         Utils.toast(err.message, "error", 4500);
       } finally {
@@ -2430,15 +2470,93 @@
     });
   }
 
-  async function triggerSingleSync(accountId) {
-    Utils.toast("正在同步该邮箱...", "info", 1600);
+  let activeSyncCount = 0;
+  let syncPollTimer = null;
+  let syncPollBusy = false;
+  let lastSyncCountsSig = "";
+
+  function resetSyncLivePolling() {
+    activeSyncCount = 0;
+    syncPollBusy = false;
+    lastSyncCountsSig = "";
+    if (syncPollTimer) {
+      clearInterval(syncPollTimer);
+      syncPollTimer = null;
+    }
+  }
+
+  function buildCountsSigFromStats(folders, accountCounts) {
+    return JSON.stringify([folders || null, accountCounts || null]);
+  }
+
+  function snapshotCurrentCountsSig() {
+    const accMap = {};
+    (State.accounts || []).forEach((a) => {
+      accMap[String(a.id)] = {
+        unread_count: a.unread_count || 0,
+        total_count: a.total_count || 0,
+      };
+    });
+    return buildCountsSigFromStats(State.stats?.folders || null, accMap);
+  }
+
+  function startSyncLivePolling() {
+    activeSyncCount += 1;
+    if (syncPollTimer) return;
+    lastSyncCountsSig = snapshotCurrentCountsSig();
+    syncPollTimer = setInterval(async () => {
+      if (!State.user || syncPollBusy || activeSyncCount <= 0) return;
+      syncPollBusy = true;
+      try {
+        const counts = await API.getCounts(State.accountId);
+        if (!State.user || !counts) return;
+        const sig = buildCountsSigFromStats(counts.folders, counts.account_counts);
+        if (sig !== lastSyncCountsSig) {
+          lastSyncCountsSig = sig;
+          applyFastCounts(counts);
+          invalidateCaches({ keepMessages: false });
+          if (State.viewMode === "list") {
+            await loadCurrentList();
+          }
+        }
+      } catch {
+        // silent retry on next tick
+      } finally {
+        syncPollBusy = false;
+      }
+    }, 1500);
+  }
+
+  function stopSyncLivePolling() {
+    activeSyncCount = Math.max(0, activeSyncCount - 1);
+    if (activeSyncCount === 0 && syncPollTimer) {
+      clearInterval(syncPollTimer);
+      syncPollTimer = null;
+      syncPollBusy = false;
+    }
+  }
+
+  async function triggerSingleSync(accountId, opts = {}) {
+    if (!opts.silentStart) {
+      Utils.toast("正在高速同步该邮箱...", "info", 1600);
+    }
+    const syncIcon = $("syncAllBtn")?.querySelector(".sync-icon");
+    if (syncIcon) syncIcon.classList.add("spinning");
+    startSyncLivePolling();
     try {
       const res = await API.syncAccount(accountId);
       Utils.toast(res.ok ? (res.message || "同步完成") : (res.error || "同步失败"), res.ok ? "success" : "error", 4200);
-      invalidateCaches({ keepMessages: false });
-      await Promise.all([refreshCounts(false), loadCurrentList()]);
+      if (State.user) {
+        invalidateCaches({ keepMessages: false });
+        await Promise.all([refreshCounts(false), loadCurrentList()]);
+      }
     } catch (err) {
       Utils.toast(err.message, "error");
+    } finally {
+      stopSyncLivePolling();
+      if (activeSyncCount === 0 && syncIcon) {
+        syncIcon.classList.remove("spinning");
+      }
     }
   }
 
