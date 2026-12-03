@@ -1,4 +1,6 @@
 """Dual-engine persistence layer (SQLite local / PostgreSQL cloud) with multi-user tenant isolation."""
+import concurrent.futures
+import copy
 import re
 import sqlite3
 import threading
@@ -142,17 +144,18 @@ def _normalize_pg_dsn(url: str) -> str:
 class _PGPool:
     """Tiny thread-safe PostgreSQL connection pool (stdlib only; works with Neon scale-to-zero)."""
 
-    def __init__(self, max_size: int = 8, max_idle: float = 240.0) -> None:
+    def __init__(self, max_size: int = 8, max_idle: float = 240.0, autocommit: bool = False) -> None:
         self._idle: List[Tuple[Any, float]] = []
         self._lock = threading.Lock()
         self._sem = threading.BoundedSemaphore(max_size)
         self._max_idle = max_idle
+        self._autocommit = autocommit
 
     def _connect(self) -> Any:
         return psycopg.connect(
             _normalize_pg_dsn(DATABASE_URL),
             row_factory=dict_row,
-            autocommit=False,
+            autocommit=self._autocommit,
             connect_timeout=15,
             keepalives=1,
             keepalives_idle=30,
@@ -184,11 +187,12 @@ class _PGPool:
                 if now - last_used > self._max_idle:
                     self._close(raw)
                     continue
-                if now - last_used > 60.0:
+                if now - last_used > 120.0:
                     try:
                         with raw.cursor() as cur:
                             cur.execute("SELECT 1")
-                        raw.rollback()
+                        if not self._autocommit:
+                            raw.rollback()
                     except Exception:
                         self._close(raw)
                         continue
@@ -208,14 +212,72 @@ class _PGPool:
             self._sem.release()
 
 
-_PG_POOL: Optional[_PGPool] = _PGPool() if USE_POSTGRES else None
+_PG_RO_POOL: Optional[_PGPool] = _PGPool(max_size=10, autocommit=True) if USE_POSTGRES else None
+_PG_RW_POOL: Optional[_PGPool] = _PGPool(max_size=6, autocommit=False) if USE_POSTGRES else None
+
+# Thread-safe short-TTL read cache (auto-invalidated on every local write commit)
+_CACHE_LOCK = threading.Lock()
+_CACHE_VER = 0
+_CACHE_STORE: Dict[Any, Tuple[int, float, Any]] = {}
+_CACHE_MISS = object()
+
+
+def invalidate_read_cache() -> None:
+    global _CACHE_VER
+    with _CACHE_LOCK:
+        _CACHE_VER += 1
+        _CACHE_STORE.clear()
+
+
+def _cache_get(key: Any) -> Any:
+    now = time.monotonic()
+    with _CACHE_LOCK:
+        entry = _CACHE_STORE.get(key)
+        if not entry:
+            return _CACHE_MISS
+        ver, exp, val = entry
+        if ver != _CACHE_VER or now >= exp:
+            _CACHE_STORE.pop(key, None)
+            return _CACHE_MISS
+        return copy.deepcopy(val)
+
+
+def _cache_set(key: Any, val: Any, ttl: float) -> None:
+    now = time.monotonic()
+    with _CACHE_LOCK:
+        if len(_CACHE_STORE) > 512:
+            _CACHE_STORE.clear()
+        _CACHE_STORE[key] = (_CACHE_VER, now + ttl, copy.deepcopy(val))
+
+
+def prewarm_db_pool() -> None:
+    """Warm up 2 read-only PostgreSQL connections in the background at server startup."""
+    if not USE_POSTGRES or _PG_RO_POOL is None:
+        return
+
+    def _warm_one() -> None:
+        raw = None
+        broken = False
+        try:
+            raw = _PG_RO_POOL.acquire()
+            with raw.cursor() as cur:
+                cur.execute("SELECT 1")
+        except Exception:
+            broken = True
+        finally:
+            if raw is not None:
+                _PG_RO_POOL.release(raw, broken=broken)
+
+    for _ in range(4):
+        threading.Thread(target=_warm_one, daemon=True).start()
 
 
 @contextmanager
 def _pg_session(write: bool):
-    """Reentrant per-thread PG session: nested get_conn/get_readonly_conn share the outer transaction."""
+    """Reentrant per-thread PG session. Read-only uses autocommit=True (zero ROLLBACK RTT)."""
     depth = getattr(_THREAD_LOCAL, "pg_depth", 0)
-    if depth > 0:
+    outer_is_write = getattr(_THREAD_LOCAL, "pg_is_write", False)
+    if depth > 0 and (not write or outer_is_write):
         _THREAD_LOCAL.pg_depth = depth + 1
         try:
             yield _THREAD_LOCAL.pg_wrapper
@@ -223,30 +285,35 @@ def _pg_session(write: bool):
             _THREAD_LOCAL.pg_depth -= 1
         return
 
-    raw = _PG_POOL.acquire()
+    pool = _PG_RW_POOL if write else _PG_RO_POOL
+    raw = pool.acquire()
     wrapper = _PGConnWrapper(raw)
+    prev_depth = depth
+    prev_wrapper = getattr(_THREAD_LOCAL, "pg_wrapper", None)
+    prev_is_write = outer_is_write
     _THREAD_LOCAL.pg_depth = 1
     _THREAD_LOCAL.pg_wrapper = wrapper
+    _THREAD_LOCAL.pg_is_write = write
     broken = False
     try:
         yield wrapper
         if write:
             raw.commit()
-        else:
-            raw.rollback()
     except _PG_CONN_ERRORS:
         broken = True
         raise
     except BaseException:
-        try:
-            raw.rollback()
-        except Exception:
-            broken = True
+        if write:
+            try:
+                raw.rollback()
+            except Exception:
+                broken = True
         raise
     finally:
-        _THREAD_LOCAL.pg_depth = 0
-        _THREAD_LOCAL.pg_wrapper = None
-        _PG_POOL.release(raw, broken=broken)
+        _THREAD_LOCAL.pg_depth = prev_depth
+        _THREAD_LOCAL.pg_wrapper = prev_wrapper
+        _THREAD_LOCAL.pg_is_write = prev_is_write
+        pool.release(raw, broken=broken)
 
 
 def _get_thread_conn() -> sqlite3.Connection:
@@ -273,7 +340,7 @@ def _get_thread_conn() -> sqlite3.Connection:
 
 @contextmanager
 def get_readonly_conn():
-    """Lock-free read connection reused per worker thread (SQLite WAL or PostgreSQL)."""
+    """Lock-free read connection reused per worker thread (SQLite WAL or PostgreSQL autocommit)."""
     if USE_POSTGRES:
         with _pg_session(write=False) as conn:
             yield conn
@@ -288,6 +355,7 @@ def get_conn():
     if USE_POSTGRES:
         with _pg_session(write=True) as conn:
             yield conn
+        invalidate_read_cache()
         return
 
     with _WRITE_LOCK:
@@ -298,6 +366,7 @@ def get_conn():
         except Exception:
             conn.rollback()
             raise
+        invalidate_read_cache()
 
 
 def _table_columns(conn: sqlite3.Connection, table_name: str) -> List[str]:
@@ -759,9 +828,15 @@ def init_db() -> None:
 # ---------------- Global & Per-User Settings ----------------
 
 def get_setting(key: str, default: str = "") -> str:
+    ck = ("setting", key)
+    cached = _cache_get(ck)
+    if cached is not _CACHE_MISS:
+        return cached if cached is not None else default
     with get_readonly_conn() as conn:
         row = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
-        return row["value"] if row else default
+        val = row["value"] if row else None
+    _cache_set(ck, val, 15.0)
+    return val if val is not None else default
 
 
 def set_setting(key: str, value: str) -> None:
@@ -774,6 +849,10 @@ def set_setting(key: str, value: str) -> None:
 
 
 def get_user_settings(user_id: int) -> Dict[str, str]:
+    ck = ("user_settings", user_id)
+    cached = _cache_get(ck)
+    if cached is not _CACHE_MISS:
+        return cached
     defaults = {
         "theme": "light",
         "block_remote_images": "true",
@@ -785,16 +864,13 @@ def get_user_settings(user_id: int) -> Dict[str, str]:
         ).fetchall()
         for r in rows:
             defaults[r["key"]] = r["value"]
+    _cache_set(ck, defaults, 15.0)
     return defaults
 
 
 def get_user_setting(user_id: int, key: str, default: str = "") -> str:
-    with get_readonly_conn() as conn:
-        row = conn.execute(
-            "SELECT value FROM user_settings WHERE user_id = ? AND key = ?",
-            (user_id, key),
-        ).fetchone()
-        return row["value"] if row else default
+    settings = get_user_settings(user_id)
+    return settings.get(key, default)
 
 
 def set_user_setting(user_id: int, key: str, value: str) -> None:
@@ -808,7 +884,7 @@ def set_user_setting(user_id: int, key: str, value: str) -> None:
 
 # ---------------- Users (Multi-User Auth & Admin) ----------------
 
-def _serialize_user(row: sqlite3.Row) -> Dict[str, Any]:
+def _serialize_user(row: Any) -> Dict[str, Any]:
     item = {
         "id": row["id"],
         "username": row["username"],
@@ -821,19 +897,31 @@ def _serialize_user(row: sqlite3.Row) -> Dict[str, Any]:
         "last_login_at": row["last_login_at"] or "",
     }
     if "account_count" in row.keys():
-        item["account_count"] = row["account_count"] or 0
+        item["account_count"] = int(row["account_count"] or 0)
     return item
 
 
 def count_users() -> int:
+    ck = ("count_users",)
+    cached = _cache_get(ck)
+    if cached is not _CACHE_MISS:
+        return cached
     with get_readonly_conn() as conn:
-        return conn.execute("SELECT COUNT(*) c FROM users").fetchone()["c"]
+        cnt = int(conn.execute("SELECT COUNT(*) c FROM users").fetchone()["c"] or 0)
+    _cache_set(ck, cnt, 15.0)
+    return cnt
 
 
 def get_user_by_id(user_id: int) -> Optional[Dict[str, Any]]:
+    ck = ("user_by_id", user_id)
+    cached = _cache_get(ck)
+    if cached is not _CACHE_MISS:
+        return cached
     with get_readonly_conn() as conn:
         row = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
-        return _serialize_user(row) if row else None
+        user = _serialize_user(row) if row else None
+    _cache_set(ck, user, 8.0)
+    return user
 
 
 def get_user_by_username(username: str) -> Optional[Dict[str, Any]]:
@@ -1007,6 +1095,10 @@ def _serialize_account(row: sqlite3.Row, include_secret: bool = False) -> Dict[s
 
 
 def list_accounts(user_id: int) -> List[Dict[str, Any]]:
+    ck = ("list_accounts", user_id)
+    cached = _cache_get(ck)
+    if cached is not _CACHE_MISS:
+        return cached
     with get_readonly_conn() as conn:
         rows = conn.execute(
             """
@@ -1028,7 +1120,9 @@ def list_accounts(user_id: int) -> List[Dict[str, Any]]:
             """,
             (user_id, user_id),
         ).fetchall()
-        return [_serialize_account(r) for r in rows]
+        res = [_serialize_account(r) for r in rows]
+    _cache_set(ck, res, 12.0)
+    return res
 
 
 def get_account(account_id: int, user_id: Optional[int] = None, include_secret: bool = False) -> Optional[Dict[str, Any]]:
@@ -1224,11 +1318,17 @@ def _safe_unlink_attachment(rel_path: str) -> None:
 # ---------------- Rules (Strictly User-Scoped) ----------------
 
 def list_rules(user_id: int) -> List[Dict[str, Any]]:
+    ck = ("list_rules", user_id)
+    cached = _cache_get(ck)
+    if cached is not _CACHE_MISS:
+        return cached
     with get_readonly_conn() as conn:
         rows = conn.execute(
             "SELECT * FROM rules WHERE user_id = ? ORDER BY id DESC", (user_id,)
         ).fetchall()
-        return [dict(r) for r in rows]
+        res = [dict(r) for r in rows]
+    _cache_set(ck, res, 15.0)
+    return res
 
 
 def create_rule(user_id: int, data: Dict[str, Any]) -> Dict[str, Any]:
@@ -1616,6 +1716,23 @@ def list_messages(
         clauses.append("m.has_attachments = 1")
 
     q = (search or "").strip()
+    ck = (
+        "list_messages",
+        user_id,
+        folder,
+        account_id,
+        category,
+        unread_only,
+        starred_only,
+        has_attachments,
+        q.lower(),
+        limit,
+        offset,
+    )
+    cached = _cache_get(ck)
+    if cached is not _CACHE_MISS:
+        return cached
+
     if q:
         like = f"%{q.lower()}%"
         clauses.append(
@@ -1627,11 +1744,6 @@ def list_messages(
     where_sql = " AND ".join(clauses)
 
     with get_readonly_conn() as conn:
-        total = conn.execute(
-            f"SELECT COUNT(*) AS cnt FROM messages m JOIN accounts a ON a.id = m.account_id WHERE {where_sql}",
-            params,
-        ).fetchone()["cnt"]
-
         rows = conn.execute(
             f"""
             SELECT m.id, m.account_id, m.folder, m.sender_name, m.sender_email,
@@ -1639,7 +1751,8 @@ def list_messages(
                    m.is_read, m.is_starred, m.has_attachments,
                    m.category, m.otp_code, m.matched_rule,
                    a.email AS account_email, a.display_name AS account_name,
-                   a.provider_id, a.color AS account_color, a.is_demo AS account_is_demo
+                   a.provider_id, a.color AS account_color, a.is_demo AS account_is_demo,
+                   COUNT(*) OVER() AS _total_cnt
             FROM messages m
             JOIN accounts a ON a.id = m.account_id
             WHERE {where_sql}
@@ -1648,6 +1761,19 @@ def list_messages(
             """,
             params + [limit, offset],
         ).fetchall()
+
+        if rows:
+            total = int(rows[0]["_total_cnt"] or 0)
+        elif offset == 0:
+            total = 0
+        else:
+            total = int(
+                conn.execute(
+                    f"SELECT COUNT(*) AS cnt FROM messages m JOIN accounts a ON a.id = m.account_id WHERE {where_sql}",
+                    params,
+                ).fetchone()["cnt"]
+                or 0
+            )
 
         items = []
         for r in rows:
@@ -1678,7 +1804,9 @@ def list_messages(
                     "matched_rule": r["matched_rule"],
                 }
             )
-        return {"items": items, "total": total}
+        res = {"items": items, "total": total}
+        _cache_set(ck, res, 10.0)
+        return res
 
 
 def get_message_detail(user_id: int, message_id: int) -> Optional[Dict[str, Any]]:
@@ -1930,83 +2058,113 @@ def delete_draft(user_id: int, draft_id: int) -> bool:
 # ---------------- Counts & Analytics (Strictly User-Scoped) ----------------
 
 def get_fast_counts(user_id: int, account_id: Optional[int] = None) -> Dict[str, Any]:
-    with get_readonly_conn() as conn:
-        acc_clause = " AND m.account_id = ?" if account_id else ""
-        acc_params = (user_id, account_id) if account_id else (user_id,)
+    ck = ("fast_counts", user_id, account_id)
+    cached = _cache_get(ck)
+    if cached is not _CACHE_MISS:
+        return cached
 
-        agg = conn.execute(
-            f"""
-            SELECT
-                SUM(CASE WHEN m.folder = 'INBOX' THEN 1 ELSE 0 END) AS inbox_total,
-                SUM(CASE WHEN m.folder = 'INBOX' AND m.is_read = 0 THEN 1 ELSE 0 END) AS inbox_unread,
-                SUM(CASE WHEN m.folder != 'TRASH' AND m.is_starred = 1 THEN 1 ELSE 0 END) AS starred_total,
-                SUM(CASE WHEN m.folder = 'SENT' THEN 1 ELSE 0 END) AS sent_total,
-                SUM(CASE WHEN m.folder = 'TRASH' THEN 1 ELSE 0 END) AS trash_total
-            FROM messages m
-            JOIN accounts a ON a.id = m.account_id
-            WHERE a.user_id = ?{acc_clause}
-            """,
-            acc_params,
-        ).fetchone()
+    acc_clause = " AND m.account_id = ?" if account_id else ""
+    acc_params = (user_id, account_id) if account_id else (user_id,)
 
-        if account_id:
-            drafts_total = conn.execute(
-                "SELECT COUNT(*) c FROM drafts WHERE user_id = ? AND account_id = ?",
-                (user_id, account_id),
-            ).fetchone()["c"]
-        else:
-            drafts_total = conn.execute(
+    def _q_agg():
+        with get_readonly_conn() as conn:
+            return conn.execute(
+                f"""
+                SELECT
+                    SUM(CASE WHEN m.folder = 'INBOX' THEN 1 ELSE 0 END) AS inbox_total,
+                    SUM(CASE WHEN m.folder = 'INBOX' AND m.is_read = 0 THEN 1 ELSE 0 END) AS inbox_unread,
+                    SUM(CASE WHEN m.folder != 'TRASH' AND m.is_starred = 1 THEN 1 ELSE 0 END) AS starred_total,
+                    SUM(CASE WHEN m.folder = 'SENT' THEN 1 ELSE 0 END) AS sent_total,
+                    SUM(CASE WHEN m.folder = 'TRASH' THEN 1 ELSE 0 END) AS trash_total
+                FROM messages m
+                JOIN accounts a ON a.id = m.account_id
+                WHERE a.user_id = ?{acc_clause}
+                """,
+                acc_params,
+            ).fetchone()
+
+    def _q_drafts():
+        with get_readonly_conn() as conn:
+            if account_id:
+                return conn.execute(
+                    "SELECT COUNT(*) c FROM drafts WHERE user_id = ? AND account_id = ?",
+                    (user_id, account_id),
+                ).fetchone()["c"]
+            return conn.execute(
                 "SELECT COUNT(*) c FROM drafts WHERE user_id = ?", (user_id,)
             ).fetchone()["c"]
 
-        cat_rows = conn.execute(
-            f"""
-            SELECT m.category,
-                   COUNT(*) AS total,
-                   SUM(CASE WHEN m.is_read = 0 THEN 1 ELSE 0 END) AS unread
-            FROM messages m
-            JOIN accounts a ON a.id = m.account_id
-            WHERE a.user_id = ? AND m.folder = 'INBOX'{acc_clause}
-            GROUP BY m.category
-            """,
-            acc_params,
-        ).fetchall()
-        cat_lookup = {r["category"]: {"total": int(r["total"] or 0), "unread": int(r["unread"] or 0)} for r in cat_rows}
-        categories = [{**c, **cat_lookup.get(c["id"], {"total": 0, "unread": 0})} for c in CATEGORIES]
+    def _q_cats():
+        with get_readonly_conn() as conn:
+            return conn.execute(
+                f"""
+                SELECT m.category,
+                       COUNT(*) AS total,
+                       SUM(CASE WHEN m.is_read = 0 THEN 1 ELSE 0 END) AS unread
+                FROM messages m
+                JOIN accounts a ON a.id = m.account_id
+                WHERE a.user_id = ? AND m.folder = 'INBOX'{acc_clause}
+                GROUP BY m.category
+                """,
+                acc_params,
+            ).fetchall()
 
-        acc_rows = conn.execute(
-            """
-            SELECT m.account_id,
-                   SUM(CASE WHEN m.folder = 'INBOX' AND m.is_read = 0 THEN 1 ELSE 0 END) AS unread_count,
-                   SUM(CASE WHEN m.folder != 'TRASH' THEN 1 ELSE 0 END) AS total_count
-            FROM messages m
-            JOIN accounts a ON a.id = m.account_id
-            WHERE a.user_id = ?
-            GROUP BY m.account_id
-            """,
-            (user_id,),
-        ).fetchall()
-        account_counts = {
-            str(r["account_id"]): {
-                "unread_count": int(r["unread_count"] or 0),
-                "total_count": int(r["total_count"] or 0),
-            }
-            for r in acc_rows
-        }
+    def _q_accs():
+        with get_readonly_conn() as conn:
+            return conn.execute(
+                """
+                SELECT m.account_id,
+                       SUM(CASE WHEN m.folder = 'INBOX' AND m.is_read = 0 THEN 1 ELSE 0 END) AS unread_count,
+                       SUM(CASE WHEN m.folder != 'TRASH' THEN 1 ELSE 0 END) AS total_count
+                FROM messages m
+                JOIN accounts a ON a.id = m.account_id
+                WHERE a.user_id = ?
+                GROUP BY m.account_id
+                """,
+                (user_id,),
+            ).fetchall()
 
-        return {
-            "account_id": account_id,
-            "folders": {
-                "INBOX": int(agg["inbox_total"] or 0),
-                "UNREAD": int(agg["inbox_unread"] or 0),
-                "STARRED": int(agg["starred_total"] or 0),
-                "SENT": int(agg["sent_total"] or 0),
-                "DRAFTS": int(drafts_total or 0),
-                "TRASH": int(agg["trash_total"] or 0),
-            },
-            "categories": categories,
-            "account_counts": account_counts,
+    if USE_POSTGRES:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+            f_agg = pool.submit(_q_agg)
+            f_dr = pool.submit(_q_drafts)
+            f_cat = pool.submit(_q_cats)
+            f_acc = pool.submit(_q_accs)
+            agg = f_agg.result()
+            drafts_total = f_dr.result()
+            cat_rows = f_cat.result()
+            acc_rows = f_acc.result()
+    else:
+        agg = _q_agg()
+        drafts_total = _q_drafts()
+        cat_rows = _q_cats()
+        acc_rows = _q_accs()
+
+    cat_lookup = {r["category"]: {"total": int(r["total"] or 0), "unread": int(r["unread"] or 0)} for r in cat_rows}
+    categories = [{**c, **cat_lookup.get(c["id"], {"total": 0, "unread": 0})} for c in CATEGORIES]
+    account_counts = {
+        str(r["account_id"]): {
+            "unread_count": int(r["unread_count"] or 0),
+            "total_count": int(r["total_count"] or 0),
         }
+        for r in acc_rows
+    }
+
+    res = {
+        "account_id": account_id,
+        "folders": {
+            "INBOX": int(agg["inbox_total"] or 0),
+            "UNREAD": int(agg["inbox_unread"] or 0),
+            "STARRED": int(agg["starred_total"] or 0),
+            "SENT": int(agg["sent_total"] or 0),
+            "DRAFTS": int(drafts_total or 0),
+            "TRASH": int(agg["trash_total"] or 0),
+        },
+        "categories": categories,
+        "account_counts": account_counts,
+    }
+    _cache_set(ck, res, 12.0)
+    return res
 
 
 def get_summary_stats(user_id: int, account_id: Optional[int] = None) -> Dict[str, Any]:
