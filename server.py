@@ -51,6 +51,7 @@ from backend.database import (
     list_drafts,
     list_messages,
     list_rules,
+    prewarm_db_pool,
     reclassify_all_messages,
     register_user,
     save_draft,
@@ -485,7 +486,7 @@ class MailHubHandler(BaseHTTPRequestHandler):
                     "ok": True,
                     "authenticated": bool(user),
                     "user": user,
-                    "has_users": count_users() > 0,
+                    "has_users": True if user else (count_users() > 0),
                     "allow_registration": _is_registration_allowed(),
                     "public_bind": _is_public_bind(),
                 }
@@ -500,17 +501,36 @@ class MailHubHandler(BaseHTTPRequestHandler):
         try:
             if path == "/api/bootstrap":
                 account_id = int(qs["account_id"][0]) if qs.get("account_id", [""])[0] else None
+                if USE_POSTGRES:
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=5) as pool:
+                        f_reg = pool.submit(_is_registration_allowed)
+                        f_acc = pool.submit(list_accounts, uid)
+                        f_cnt = pool.submit(get_fast_counts, uid, account_id)
+                        f_rul = pool.submit(list_rules, uid)
+                        f_set = pool.submit(get_user_settings, uid)
+                        allow_reg = f_reg.result()
+                        accounts = f_acc.result()
+                        counts = f_cnt.result()
+                        rules = f_rul.result()
+                        settings = f_set.result()
+                else:
+                    allow_reg = _is_registration_allowed()
+                    accounts = list_accounts(uid)
+                    counts = get_fast_counts(uid, account_id=account_id)
+                    rules = list_rules(uid)
+                    settings = get_user_settings(uid)
+
                 self._send_json(
                     {
                         "ok": True,
                         "user": user,
-                        "allow_registration": _is_registration_allowed(),
+                        "allow_registration": allow_reg,
                         "providers": PROVIDERS,
                         "categories": CATEGORIES,
-                        "accounts": list_accounts(uid),
-                        "stats": get_summary_stats(uid, account_id=account_id),
-                        "rules": list_rules(uid),
-                        "settings": get_user_settings(uid),
+                        "accounts": accounts,
+                        "stats": counts,
+                        "rules": rules,
+                        "settings": settings,
                     }
                 )
                 return
@@ -1168,6 +1188,7 @@ class MailHubHandler(BaseHTTPRequestHandler):
 def bootstrap_application() -> None:
     ensure_directories()
     init_db()
+    prewarm_db_pool()
 
 
 def run_server(host: str = HOST, port: int = PORT) -> None:
