@@ -214,7 +214,77 @@
     $("authOverlay").classList.add("hidden");
   }
 
+  const BOOT_SNAP_KEY = "omnimail:boot_snap_v1";
+
+  function clearBootSnapshot() {
+    try {
+      localStorage.removeItem(BOOT_SNAP_KEY);
+    } catch {
+      // ignore storage quota/privacy mode errors
+    }
+  }
+
+  function saveBootSnapshot() {
+    if (!State.user || State.folder !== "INBOX" || State.accountId || State.category || State.quickFilter !== "all" || State.search) {
+      return;
+    }
+    try {
+      const payload = {
+        ts: Date.now(),
+        user: State.user,
+        allowRegistration: State.allowRegistration,
+        providers: State.providers,
+        categories: State.categories,
+        accounts: State.accounts,
+        stats: State.stats,
+        rules: State.rules,
+        settings: State.settings,
+        messages: (State.messages || []).slice(0, PAGE_SIZE),
+        totalMessages: State.totalMessages || 0,
+      };
+      localStorage.setItem(BOOT_SNAP_KEY, JSON.stringify(payload));
+    } catch {
+      // ignore storage errors
+    }
+  }
+
+  function restoreBootSnapshot() {
+    try {
+      const raw = localStorage.getItem(BOOT_SNAP_KEY);
+      if (!raw) return false;
+      const snap = JSON.parse(raw);
+      if (!snap || !snap.user || !snap.ts || Date.now() - snap.ts > 7 * 24 * 3600 * 1000) {
+        clearBootSnapshot();
+        return false;
+      }
+      State.user = snap.user;
+      State.allowRegistration = Boolean(snap.allowRegistration);
+      State.hasUsers = true;
+      State.providers = snap.providers || [];
+      State.categories = snap.categories || [];
+      State.accounts = snap.accounts || [];
+      State.rules = snap.rules || [];
+      State.stats = snap.stats || null;
+      State.settings = snap.settings || {};
+      State.messages = snap.messages || [];
+      State.totalMessages = snap.totalMessages || 0;
+
+      applyTheme(State.settings.theme || "light");
+      renderUserProfile();
+      populateCategorySelects();
+      renderSidebar();
+      updateListHeaderTitle();
+      updateListCountLabel();
+      renderMessageList();
+      return true;
+    } catch {
+      clearBootSnapshot();
+      return false;
+    }
+  }
+
   function wipeWorkspaceOnLogout() {
+    clearBootSnapshot();
     resetSyncLivePolling();
     invalidateCaches({ keepMessages: false });
     State.user = null;
@@ -267,11 +337,27 @@
       }
     });
 
+    const hadSnapshot = restoreBootSnapshot();
+    if (hadSnapshot) {
+      // Instant paint succeeded: verify session & refresh directly via bootstrap+listMessages (saves /api/auth/status RTT)
+      try {
+        await loadBootstrapAndMessages();
+        runSyncFlow({ auto: true });
+      } catch (err) {
+        // 401 is handled by omnimail:auth-required (which clears snapshot and shows login modal)
+        if (State.user) {
+          Utils.toast(`刷新数据失败：${err.message}`, "error");
+        }
+      }
+      return;
+    }
+
     try {
       const auth = await API.authStatus();
       State.hasUsers = Boolean(auth.has_users);
       State.allowRegistration = Boolean(auth.allow_registration);
       if (!auth.authenticated) {
+        clearBootSnapshot();
         applyTheme("light");
         showAuthOverlay(State.hasUsers ? "login" : "register");
         return;
@@ -316,6 +402,7 @@
     updateListHeaderTitle();
     updateListCountLabel();
     renderMessageList();
+    saveBootSnapshot();
   }
 
   /** Full metadata refresh — only called when accounts/rules/settings change. */
