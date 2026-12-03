@@ -14,6 +14,7 @@ import ssl
 import threading
 from datetime import datetime, timezone
 from email.header import Header, decode_header
+from email.headerregistry import Address
 from email.message import EmailMessage
 from email.utils import formataddr, formatdate, make_msgid, parseaddr, parsedate_to_datetime
 from pathlib import Path
@@ -115,6 +116,10 @@ def _friendly_error(exc: Exception, stage: str, host: str, port: int) -> str:
         return f"{stage} 被邮箱安全策略拦截（Unsafe Login）。请确认已开启 IMAP 服务并使用客户端授权密码。"
     if "authentication failed" in low or "invalid credentials" in low or "login failed" in low or "535" in low:
         return f"{stage} 身份认证失败：请确认填写的是「客户端授权码 / 应用专用密码」（而非网页登录密码），且已在原邮箱设置中开启 IMAP/SMTP 服务。"
+    if "network is unreachable" in low or "errno 101" in low:
+        if "smtp" in stage.lower():
+            return f"{stage} 网络不可达（{host}:{port}）：当前云平台免费版可能封锁了对外 SMTP 465/587 发信端口；请改用本地版（127.0.0.1:8765）发信或迁移至放行 SMTP 的服务器。"
+        return f"{stage} 网络不可达（{host}:{port}），请检查服务器网络或端口限制。"
     if "ssl" in low or "wrong version number" in low:
         return f"{stage} SSL/TLS 握手失败（{host}:{port}）：请核对端口与加密模式是否匹配（SSL 通常为 993/465，STARTTLS 为 143/587）。"
     return f"{stage} 失败（{host}:{port}）：{text}"
@@ -1415,7 +1420,10 @@ def send_email(user_id: int, payload: Dict[str, Any]) -> Dict[str, Any]:
 
     msg = EmailMessage()
     safe_display = sanitize_header_value(account["display_name"])
-    msg["From"] = formataddr((str(Header(safe_display, "utf-8")), account["email"]))
+    try:
+        msg["From"] = Address(display_name=safe_display, addr_spec=account["email"])
+    except Exception:
+        msg["From"] = formataddr((safe_display, account["email"]))
     msg["To"] = ", ".join(to_addrs)
     if cc_addrs:
         msg["Cc"] = ", ".join(cc_addrs)
@@ -1428,8 +1436,21 @@ def send_email(user_id: int, payload: Dict[str, Any]) -> Dict[str, Any]:
         msg["References"] = in_reply_to
 
     msg.set_content(body_text or "")
-    if body_html:
-        msg.add_alternative(body_html, subtype="html")
+    has_rich_html = bool(
+        body_html
+        and re.search(
+            r"<(?:b|strong|i|em|u|a|ul|ol|li|h[1-6]|table|img|blockquote|span|font|hr|p|div|br)\b",
+            body_html,
+            re.IGNORECASE,
+        )
+    )
+    if has_rich_html:
+        html_doc = (
+            body_html
+            if re.search(r"(?i)<html\b|<!doctype", body_html)
+            else f'<!DOCTYPE html><html><head><meta charset="utf-8"></head><body>{body_html}</body></html>'
+        )
+        msg.add_alternative(html_doc, subtype="html")
 
     # Decode & persist attachments
     ensure_directories()
@@ -1458,6 +1479,7 @@ def send_email(user_id: int, payload: Dict[str, Any]) -> Dict[str, Any]:
                 "size_bytes": len(raw_bytes),
                 "storage_path": f"acc_{account_id}/{disk_name}",
                 "content_id": "",
+                "content_blob": raw_bytes if (USE_POSTGRES and len(raw_bytes) <= 1024 * 1024) else None,
             }
         )
 
@@ -1467,7 +1489,10 @@ def send_email(user_id: int, payload: Dict[str, Any]) -> Dict[str, Any]:
         try:
             server = _open_smtp(account["smtp_host"], account["smtp_port"], account["smtp_security"])
             server.login(account["email"], account["password"])
-            server.send_message(msg, from_addr=account["email"], to_addrs=all_rcpts)
+            refused = server.send_message(msg, from_addr=account["email"], to_addrs=all_rcpts)
+            if refused:
+                details = "; ".join(f"{addr}: {info}" for addr, info in refused.items())
+                return {"ok": False, "error": f"部分或全部收件人被 SMTP 服务器拒收：{details}"}
         except Exception as exc:
             return {
                 "ok": False,
